@@ -1995,6 +1995,73 @@ fn advance_finds_the_branch_in_git_when_the_list_is_only_the_tip() {
     assert_eq!(remote_tip("old").as_deref(), Some(behind2.as_str()));
 }
 
+/// The branch only moves to a C on main's first-parent history, as origin has it.
+#[test]
+fn advance_refuses_a_c_that_is_not_on_mains_first_parent_history() {
+    let root = repo("advance-main");
+    let bare = root.with_file_name("advance-main-origin.git");
+    let _ = std::fs::remove_dir_all(&bare);
+    std::fs::create_dir_all(&bare).expect("mkdir");
+    git(&bare, &["init", "-q", "--bare"]);
+    git(&root, &["remote", "add", "origin", bare.to_str().expect("UTF-8")]);
+    git(&root, &["checkout", "-q", "-B", "main"]);
+    for n in 0..4 {
+        git(&root, &["commit", "-q", "--allow-empty", "-m", &format!("c{n}")]);
+    }
+    git(&root, &["push", "-q", "origin", "main"]);
+    let (c3, c1) = (head(&root, "HEAD"), head(&root, "HEAD~2"));
+    let remote_tip = |branch: &str| {
+        let out =
+            Command::new("git").args(["ls-remote", bare.to_str().expect("UTF-8"), &format!("refs/heads/{branch}")]).output().expect("git");
+        String::from_utf8_lossy(&out.stdout).split_whitespace().next().map(str::to_owned)
+    };
+    let list = |text: &str| std::fs::write(root.join("commits.txt"), text).expect("write");
+    let run = |branch: &str| release_plan(&root, &["advance", "--branch", branch, "--commits", "commits.txt"]);
+    git(&root, &["push", "-q", "origin", &format!("{c1}:refs/heads/green")]);
+
+    // Main is rewritten to c1 plus a new commit; a late green run of the old c3 must not pull `green` onto it.
+    git(&root, &["checkout", "-q", "-B", "rewritten", &c1]);
+    git(&root, &["commit", "-q", "--allow-empty", "-m", "new1"]);
+    git(&root, &["push", "-q", "-f", "origin", "rewritten:main"]);
+    git(&root, &["fetch", "-q", "origin"]);
+    git(&root, &["checkout", "-q", "main"]);
+    list(&format!("{c3} 9 success\n"));
+    let (code, out) = run("green");
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("action=refuse") && out.contains("first-parent"), "{out}");
+    assert_eq!(remote_tip("green").as_deref(), Some(c1.as_str()), "left where it was");
+    // No branch yet: not created at it either.
+    let (_, out) = run("fresh");
+    assert!(out.contains("action=refuse") && out.contains("first-parent"), "{out}");
+    assert_eq!(remote_tip("fresh"), None);
+
+    // A C that is only a merge's second parent is on main's history, but not on its first-parent line.
+    let new1 = head(&root, "rewritten");
+    git(&root, &["checkout", "-q", "-B", "topic", &c1]);
+    git(&root, &["commit", "-q", "--allow-empty", "-m", "topic"]);
+    let topic = head(&root, "HEAD");
+    git(&root, &["checkout", "-q", "-B", "merged", &new1]);
+    git(&root, &["merge", "-q", "--no-ff", "-m", "merge topic", &topic]);
+    git(&root, &["push", "-q", "-f", "origin", "merged:main"]);
+    git(&root, &["fetch", "-q", "origin"]);
+    list(&format!("{topic} 9 success\n"));
+    let (code, out) = run("green");
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("action=refuse") && out.contains("first-parent"), "{out}");
+    assert_eq!(remote_tip("green").as_deref(), Some(c1.as_str()));
+    // The merge itself is on the first-parent line: moves.
+    list(&format!("{} 9 success\n", head(&root, "merged")));
+    let (_, out) = run("green");
+    assert!(out.contains("action=move"), "{out}");
+    assert_eq!(remote_tip("green"), Some(head(&root, "merged")));
+
+    // Main unreadable (no origin/main): can't tell, so refused.
+    git(&root, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    let (_, out) = run("fresh");
+    assert!(out.contains("action=refuse") && out.contains("can't tell"), "{out}");
+    assert_eq!(remote_tip("fresh"), None);
+}
+
 /// The commands there were before `changelog`, unchanged, and `changelog`'s own.
 #[test]
 fn the_commands_are_listed() {

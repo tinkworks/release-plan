@@ -167,6 +167,24 @@ pub fn decide_with(commits: &[Commit], branch_tip: Option<&str>, ancestry: Optio
     ))
 }
 
+/// `answer`, unless it moves or creates the branch at a C that isn't on main's first-parent history: then a refusal.
+/// `on_main` is whether C is in main's first-parent list as git reads it, or why that can't be read; "can't tell" is
+/// a refusal, never a move. A rewritten main leaves late green runs of the old commits behind, and the branch must
+/// not follow them.
+#[must_use]
+pub fn require_on_main(answer: Answer, on_main: Result<bool, String>) -> Answer {
+    if !matches!(answer.action, Action::Move | Action::Create) {
+        return answer;
+    }
+    let to = answer.to.as_deref().map_or("none", short).to_owned();
+    let why = match on_main {
+        Ok(true) => return answer,
+        Ok(false) => format!("C {to} isn't on main's first-parent history (main was rewritten, or C came in as a merge's second parent)"),
+        Err(reason) => format!("can't tell if C {to} is on main's first-parent history: {reason}"),
+    };
+    Answer { action: Action::Refuse, to: None, why }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,5 +242,19 @@ mod tests {
         // Never to a commit that isn't green.
         let red = commits(&[Failure]);
         assert_eq!(decide_with(&red, Some(&off), Some(&Ancestry::Behind)).unwrap().action, Action::Refuse);
+    }
+
+    #[test]
+    fn only_a_c_on_mains_first_parent_history_moves_the_branch() {
+        let list = commits(&[Success]);
+        let moved = decide(&list, None).unwrap();
+        assert_eq!(require_on_main(moved.clone(), Ok(true)).action, Action::Create);
+        let off = require_on_main(moved.clone(), Ok(false));
+        assert!((off.action, off.to.is_none()) == (Action::Refuse, true) && off.why.contains("first-parent"), "{off}");
+        let unknown = require_on_main(moved, Err("no origin/main".into()));
+        assert!(unknown.action == Action::Refuse && unknown.why.contains("can't tell"), "{unknown}");
+        // Nothing moves, so nothing to check.
+        let none = decide(&list, Some(&at(&list, 0))).unwrap();
+        assert_eq!(require_on_main(none, Err("x".into())).action, Action::None);
     }
 }

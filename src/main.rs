@@ -1462,27 +1462,83 @@ fn advance_branch(root: &Path, branch: &str, commits: &Path) -> anyhow::Result<E
     ensure!(branch != default, "`{branch}` is the default branch: advance keeps a branch like `green`, and never pushes to {default}");
     let text = if commits.as_os_str() == "-" { stdin_text()? } else { read(&root.join(commits))? };
     let commits = pick::parse_commits(&text).context("--commits")?;
-    let tip = git(root, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/origin/{branch}")])
-        .ok()
-        .or_else(|| git(root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).ok())
-        .map(|sha| sha.trim().to_owned());
+    let tip = match (branch_ref(root, &format!("refs/remotes/origin/{branch}"))?, branch_ref(root, &format!("refs/heads/{branch}"))?) {
+        (Some(sha), _) | (None, Some(sha)) => Some(sha),
+        (None, None) => None,
+    };
     // The list ends at the first green commit, so the branch's commit is often not in it: ask git, never guess.
     let ancestry = match (tip.as_deref(), advance::target(&commits)) {
         (Some(tip), Some(c)) if tip != c.sha && !commits.iter().any(|o| o.sha == tip) => Some(ancestry(root, tip, &c.sha)),
         _ => None,
     };
-    let answer = advance::decide_with(&commits, tip.as_deref(), ancestry.as_ref())?;
+    let mut answer = advance::decide_with(&commits, tip.as_deref(), ancestry.as_ref())?;
+    if matches!(answer.action, advance::Action::Move | advance::Action::Create)
+        && let Some(to) = answer.to.clone()
+    {
+        answer = advance::require_on_main(answer, on_first_parent_of_main(root, &default, &to));
+    }
     if matches!(answer.action, advance::Action::Move | advance::Action::Create)
         && let Some(to) = &answer.to
     {
         // No --force: a branch that moved under us makes this fail rather than rewrite it.
-        git(root, &["push", "origin", &format!("{to}:refs/heads/{branch}")]).with_context(|| format!("push {branch} to {to}"))?;
+        git(root, &["--no-replace-objects", "push", "origin", &format!("{to}:refs/heads/{branch}")])
+            .with_context(|| format!("push {branch} to {to}"))?;
     }
     println!("branch={branch}");
     println!("from={}", tip.as_deref().unwrap_or("none"));
     println!("to={}", answer.to.as_deref().unwrap_or("none"));
     print!("{answer}");
     Ok(ExitCode::SUCCESS)
+}
+
+/// The commit a ref names, `None` if the ref is absent. `rev-parse --verify --quiet` exits 1 for absent; anything
+/// else (an unreadable repository, say) is an error, never "no branch".
+fn branch_ref(root: &Path, name: &str) -> anyhow::Result<Option<String>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["--no-replace-objects", "rev-parse", "--verify", "--quiet", name])
+        .output()
+        .context("start git")?;
+    match out.status.code() {
+        Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())),
+        Some(1) => Ok(None),
+        _ => bail!("git rev-parse {name}: {}", String::from_utf8_lossy(&out.stderr).trim()),
+    }
+}
+
+/// Whether `c` is in `git rev-list --first-parent origin/<default>`, read from the tip and stopped at `c`, so a `c`
+/// near the tip costs a few commits. Why not, if that can't be read.
+fn on_first_parent_of_main(root: &Path, default: &str, c: &str) -> Result<bool, String> {
+    use std::io::BufRead;
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["--no-replace-objects", "rev-list", "--first-parent", &format!("refs/remotes/origin/{default}"), "--"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("start git: {e}"))?;
+    let stdout = child.stdout.take().ok_or("no git output")?;
+    let mut found = false;
+    for line in std::io::BufReader::new(stdout).lines() {
+        if line.map_err(|e| format!("read git: {e}"))?.trim() == c {
+            found = true;
+            break;
+        }
+    }
+    if found {
+        // Enough read: stop git rather than let it walk the rest.
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(true);
+    }
+    let out = child.wait_with_output().map_err(|e| format!("wait for git: {e}"))?;
+    if out.status.success() {
+        Ok(false)
+    } else {
+        Err(format!("git rev-list origin/{default}: {}", String::from_utf8_lossy(&out.stderr).trim()))
+    }
 }
 
 /// How `branch` stands to `c` in this clone's history. A shallow clone, or a commit that isn't here, is `Unknown`:
@@ -1498,7 +1554,7 @@ fn ancestry(root: &Path, branch: &str, c: &str) -> advance::Ancestry {
         let out = Command::new("git")
             .arg("-C")
             .arg(root)
-            .args(["merge-base", "--is-ancestor", a, b])
+            .args(["--no-replace-objects", "merge-base", "--is-ancestor", a, b])
             .output()
             .map_err(|e| format!("start git: {e}"))?;
         match out.status.code() {
