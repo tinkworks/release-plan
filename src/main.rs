@@ -1466,7 +1466,12 @@ fn advance_branch(root: &Path, branch: &str, commits: &Path) -> anyhow::Result<E
         .ok()
         .or_else(|| git(root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).ok())
         .map(|sha| sha.trim().to_owned());
-    let answer = advance::decide(&commits, tip.as_deref())?;
+    // The list ends at the first green commit, so the branch's commit is often not in it: ask git, never guess.
+    let ancestry = match (tip.as_deref(), advance::target(&commits)) {
+        (Some(tip), Some(c)) if tip != c.sha && !commits.iter().any(|o| o.sha == tip) => Some(ancestry(root, tip, &c.sha)),
+        _ => None,
+    };
+    let answer = advance::decide_with(&commits, tip.as_deref(), ancestry.as_ref())?;
     if matches!(answer.action, advance::Action::Move | advance::Action::Create)
         && let Some(to) = &answer.to
     {
@@ -1478,6 +1483,36 @@ fn advance_branch(root: &Path, branch: &str, commits: &Path) -> anyhow::Result<E
     println!("to={}", answer.to.as_deref().unwrap_or("none"));
     print!("{answer}");
     Ok(ExitCode::SUCCESS)
+}
+
+/// How `branch` stands to `c` in this clone's history. A shallow clone, or a commit that isn't here, is `Unknown`:
+/// there, "not an ancestor" can't be told from "the history is cut off".
+fn ancestry(root: &Path, branch: &str, c: &str) -> advance::Ancestry {
+    use advance::Ancestry::{Ahead, Behind, Diverged, Unknown};
+    match git(root, &["rev-parse", "--is-shallow-repository"]) {
+        Ok(out) if out.trim() == "false" => {}
+        Ok(_) => return Unknown("this is a shallow clone: fetch the full history (fetch-depth: 0)".into()),
+        Err(e) => return Unknown(format!("{e:#}")),
+    }
+    let is_ancestor = |a: &str, b: &str| -> Result<bool, String> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["merge-base", "--is-ancestor", a, b])
+            .output()
+            .map_err(|e| format!("start git: {e}"))?;
+        match out.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(format!("git merge-base: {}", String::from_utf8_lossy(&out.stderr).trim())),
+        }
+    };
+    match (is_ancestor(branch, c), is_ancestor(c, branch)) {
+        (Ok(true), _) => Behind,
+        (Ok(false), Ok(true)) => Ahead,
+        (Ok(false), Ok(false)) => Diverged,
+        (Err(e), _) | (_, Err(e)) => Unknown(e),
+    }
 }
 
 /// The repository's default branch, from `origin/HEAD`, else `main` or `master` if one is there.

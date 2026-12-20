@@ -1927,6 +1927,74 @@ fn advance_moves_a_branch_forward_only() {
     assert_eq!(remote_tip("green").as_deref(), Some(mid.as_str()), "left where it was");
 }
 
+/// A Green run lists only the green tip, so the branch's commit is found with git instead of in the list.
+#[test]
+fn advance_finds_the_branch_in_git_when_the_list_is_only_the_tip() {
+    let root = repo("advance-ancestry");
+    let bare = root.with_file_name("advance-ancestry-origin.git");
+    let _ = std::fs::remove_dir_all(&bare);
+    std::fs::create_dir_all(&bare).expect("mkdir");
+    git(&bare, &["init", "-q", "--bare"]);
+    git(&root, &["remote", "add", "origin", bare.to_str().expect("UTF-8")]);
+    git(&root, &["checkout", "-q", "-B", "main"]);
+    for n in 0..4 {
+        git(&root, &["commit", "-q", "--allow-empty", "-m", &format!("c{n}")]);
+    }
+    git(&root, &["push", "-q", "origin", "main"]);
+    let (tip, behind2, behind1) = (head(&root, "HEAD"), head(&root, "HEAD~2"), head(&root, "HEAD~1"));
+    let remote_tip = |branch: &str| {
+        let out =
+            Command::new("git").args(["ls-remote", bare.to_str().expect("UTF-8"), &format!("refs/heads/{branch}")]).output().expect("git");
+        String::from_utf8_lossy(&out.stdout).split_whitespace().next().map(str::to_owned)
+    };
+    let publish = |branch: &str, sha: &str| git(&root, &["push", "-q", "-f", "origin", &format!("{sha}:refs/heads/{branch}")]);
+    let list = |dir: &Path, text: &str| std::fs::write(dir.join("commits.txt"), text).expect("write");
+    let run = |dir: &Path, branch: &str| release_plan(dir, &["advance", "--branch", branch, "--commits", "commits.txt"]);
+    list(&root, &format!("{tip} 9 success\n"));
+
+    // Two first-parent commits behind the only listed, green tip: moves.
+    publish("green", &behind2);
+    git(&root, &["fetch", "-q", "origin"]);
+    let (code, out) = run(&root, "green");
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("action=move") && out.contains(&format!("to={tip}")), "{out}");
+    assert_eq!(remote_tip("green").as_deref(), Some(tip.as_str()));
+    // Already on the tip: nothing.
+    let (_, out) = run(&root, "green");
+    assert!(out.contains("action=none"), "{out}");
+
+    // Diverged: refused, left alone.
+    git(&root, &["checkout", "-q", "-b", "side", &behind1]);
+    git(&root, &["commit", "-q", "--allow-empty", "-m", "side"]);
+    let side = head(&root, "HEAD");
+    git(&root, &["checkout", "-q", "main"]);
+    publish("side", &side);
+    // Ahead of the target: refused.
+    publish("ahead", &tip);
+    for (branch, word, was, target) in [("side", "rewrite", &side, &tip), ("ahead", "backwards", &tip, &behind1)] {
+        list(&root, &format!("{target} 9 success\n"));
+        git(&root, &["fetch", "-q", "origin"]);
+        let (code, out) = run(&root, branch);
+        assert_eq!(code, Some(0), "{out}");
+        assert!(out.contains("action=refuse") && out.contains(word), "{out}");
+        assert_eq!(remote_tip(branch).as_deref(), Some(was.as_str()));
+    }
+
+    // A shallow clone can't tell, so it refuses, with the reason.
+    let shallow = root.with_file_name("advance-ancestry-shallow");
+    let _ = std::fs::remove_dir_all(&shallow);
+    let url = format!("file://{}", bare.to_str().expect("UTF-8"));
+    git(&root, &["clone", "-q", "--depth=1", "--branch", "main", &url, shallow.to_str().expect("UTF-8")]);
+    git(&shallow, &["fetch", "-q", "--depth=1", "origin", "+refs/heads/side:refs/remotes/origin/side"]);
+    publish("old", &behind2);
+    git(&shallow, &["fetch", "-q", "--depth=1", "origin", "+refs/heads/old:refs/remotes/origin/old"]);
+    list(&shallow, &format!("{tip} 9 success\n"));
+    let (code, out) = run(&shallow, "old");
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("action=refuse") && out.contains("shallow"), "{out}");
+    assert_eq!(remote_tip("old").as_deref(), Some(behind2.as_str()));
+}
+
 /// The commands there were before `changelog`, unchanged, and `changelog`'s own.
 #[test]
 fn the_commands_are_listed() {

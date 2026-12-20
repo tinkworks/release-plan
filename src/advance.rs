@@ -36,6 +36,21 @@ impl fmt::Display for Action {
     }
 }
 
+/// How the branch's commit stands to C, read from git when the branch's commit isn't in the list. The list ends at
+/// the first green commit, so in a run on a green tip it is only the tip and can't show where the branch is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Ancestry {
+    /// The branch's commit is a proper ancestor of C: C descends from it.
+    Behind,
+    /// C is an ancestor of the branch's commit: the branch is ahead of C.
+    Ahead,
+    /// Neither is an ancestor of the other.
+    Diverged,
+    /// The history can't be read (a shallow clone, a commit that isn't fetched). Why, for people.
+    Unknown(String),
+}
+
 /// The answer. Displayed, it is `action=` and `why=` lines.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -68,6 +83,23 @@ fn short(sha: &str) -> &str {
 ///
 /// When the list is empty, or a commit is listed twice.
 pub fn decide(commits: &[Commit], branch_tip: Option<&str>) -> Result<Answer, Error> {
+    decide_with(commits, branch_tip, None)
+}
+
+/// The commit the branch moves to: the newest in `commits` whose own CI run passed, `None` if there is none.
+#[must_use]
+pub fn target(commits: &[Commit]) -> Option<&Commit> {
+    commits.iter().find(|c| c.status == Status::Success)
+}
+
+/// [`decide`], with `ancestry` for a branch commit that isn't in `commits`: how git says it stands to C (see
+/// [`target`]). `None` is "not read", and a branch commit that is neither C nor in the list is then refused. Only
+/// [`Ancestry::Behind`] lets a branch commit outside the list move; anything else is a refusal with its reason.
+///
+/// # Errors
+///
+/// When the list is empty, or a commit is listed twice.
+pub fn decide_with(commits: &[Commit], branch_tip: Option<&str>, ancestry: Option<&Ancestry>) -> Result<Answer, Error> {
     let tip = commits.first().ok_or_else(|| Error("no commits: the list is empty".into()))?;
     for (n, c) in commits.iter().enumerate() {
         if commits[..n].iter().any(|o| o.sha == c.sha) {
@@ -75,7 +107,7 @@ pub fn decide(commits: &[Commit], branch_tip: Option<&str>) -> Result<Answer, Er
         }
     }
     let answer = |action, to: Option<&str>, why: String| Answer { action, to: to.map(str::to_owned), why };
-    let Some(c) = commits.iter().find(|c| c.status == Status::Success) else {
+    let Some(c) = target(commits) else {
         return Ok(answer(Action::Refuse, None, format!("no commit down to {} has a green CI run of its own", short(&tip.sha))));
     };
     let Some(branch_tip) = branch_tip else {
@@ -85,15 +117,40 @@ pub fn decide(commits: &[Commit], branch_tip: Option<&str>) -> Result<Answer, Er
         return Ok(answer(Action::None, Some(&c.sha), format!("the branch is at C {} already", short(&c.sha))));
     }
     let Some(at) = commits.iter().position(|o| o.sha == branch_tip) else {
-        return Ok(answer(
-            Action::Refuse,
-            None,
-            format!(
-                "the branch is on {}, which isn't on main's history from {}: moving it could rewrite it",
-                short(branch_tip),
-                short(&tip.sha)
+        let (action, to, why) = match ancestry {
+            Some(Ancestry::Behind) => {
+                (Action::Move, Some(c.sha.as_str()), format!("C is {}, a descendant of the branch's {}", short(&c.sha), short(branch_tip)))
+            }
+            Some(Ancestry::Ahead) => (
+                Action::Refuse,
+                None,
+                format!("the branch is on {}, newer than C {}: moving it would go backwards", short(branch_tip), short(&c.sha)),
             ),
-        ));
+            Some(Ancestry::Diverged) => (
+                Action::Refuse,
+                None,
+                format!(
+                    "the branch is on {}, which isn't an ancestor of C {}: moving it could rewrite it",
+                    short(branch_tip),
+                    short(&c.sha)
+                ),
+            ),
+            Some(Ancestry::Unknown(reason)) => (
+                Action::Refuse,
+                None,
+                format!("can't tell if the branch's {} is an ancestor of C {}: {reason}", short(branch_tip), short(&c.sha)),
+            ),
+            None => (
+                Action::Refuse,
+                None,
+                format!(
+                    "the branch is on {}, which isn't on main's history from {}: moving it could rewrite it",
+                    short(branch_tip),
+                    short(&tip.sha)
+                ),
+            ),
+        };
+        return Ok(answer(action, to, why));
     };
     let Some(c_at) = commits.iter().position(|o| o.sha == c.sha) else { unreachable!("C is from commits") };
     if at < c_at {
@@ -142,5 +199,30 @@ mod tests {
         let mut list = twice.clone();
         list[1].sha = list[0].sha.clone();
         assert!(decide(&list, None).is_err());
+    }
+
+    #[test]
+    fn a_branch_outside_the_list_moves_only_when_git_says_it_is_behind_c() {
+        // A green tip alone, as in a run on a green commit.
+        let list = commits(&[Success]);
+        let off = "e".repeat(40);
+        let run = |a: Option<Ancestry>| decide_with(&list, Some(&off), a.as_ref()).unwrap();
+        let moved = run(Some(Ancestry::Behind));
+        assert_eq!((moved.action, moved.to.as_deref()), (Action::Move, Some(list[0].sha.as_str())));
+        for (a, word) in [
+            (Some(Ancestry::Ahead), "backwards"),
+            (Some(Ancestry::Diverged), "rewrite"),
+            (Some(Ancestry::Unknown("shallow".into())), "can't tell"),
+            (None, "rewrite"),
+        ] {
+            let r = run(a);
+            assert!(r.action == Action::Refuse && r.to.is_none() && r.why.contains(word), "{}", r.why);
+        }
+        // On C already, or no branch: git's answer isn't needed.
+        assert_eq!(decide_with(&list, Some(&list[0].sha), Some(&Ancestry::Diverged)).unwrap().action, Action::None);
+        assert_eq!(decide_with(&list, None, Some(&Ancestry::Diverged)).unwrap().action, Action::Create);
+        // Never to a commit that isn't green.
+        let red = commits(&[Failure]);
+        assert_eq!(decide_with(&red, Some(&off), Some(&Ancestry::Behind)).unwrap().action, Action::Refuse);
     }
 }
