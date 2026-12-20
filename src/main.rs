@@ -1475,7 +1475,8 @@ fn advance_branch(root: &Path, branch: &str, commits: &Path) -> anyhow::Result<E
     if matches!(answer.action, advance::Action::Move | advance::Action::Create)
         && let Some(to) = answer.to.clone()
     {
-        answer = advance::require_on_main(answer, on_first_parent_of_main(root, &default, &to));
+        let on_main = fetch_main(root, &default).and_then(|()| on_first_parent_of_main(root, &default, &to));
+        answer = advance::require_on_main(answer, on_main);
     }
     if matches!(answer.action, advance::Action::Move | advance::Action::Create)
         && let Some(to) = &answer.to
@@ -1491,8 +1492,10 @@ fn advance_branch(root: &Path, branch: &str, commits: &Path) -> anyhow::Result<E
     Ok(ExitCode::SUCCESS)
 }
 
-/// The commit a ref names, `None` if the ref is absent. `rev-parse --verify --quiet` exits 1 for absent; anything
-/// else (an unreadable repository, say) is an error, never "no branch".
+/// The commit a ref names, `None` if the ref is absent. `rev-parse --verify --quiet` exits 1 for a missing ref and for
+/// a ref file that is garbage, empty or unreadable alike (`show-ref --exists` tells them apart, but needs git 2.43).
+/// So after an exit 1 a loose ref file that is there makes it an error: only no file, and no packed ref (that would
+/// have answered), is "no branch".
 fn branch_ref(root: &Path, name: &str) -> anyhow::Result<Option<String>> {
     let out = Command::new("git")
         .arg("-C")
@@ -1502,9 +1505,24 @@ fn branch_ref(root: &Path, name: &str) -> anyhow::Result<Option<String>> {
         .context("start git")?;
     match out.status.code() {
         Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())),
-        Some(1) => Ok(None),
+        Some(1) => {
+            let path = git(root, &["rev-parse", "--git-path", name])?;
+            match std::fs::symlink_metadata(root.join(path.trim())) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Ok(_) => bail!("{name} is there but git can't read it: fix or delete it, then run again"),
+                Err(e) => bail!("{name}: {e}"),
+            }
+        }
         _ => bail!("git rev-parse {name}: {}", String::from_utf8_lossy(&out.stderr).trim()),
     }
+}
+
+/// Fetches `origin`'s default branch into `refs/remotes/origin/<default>`, so the check that C is on main reads
+/// main as it is now, not as the run's checkout had it. Why not, if it can't.
+fn fetch_main(root: &Path, default: &str) -> Result<(), String> {
+    git(root, &["--no-replace-objects", "fetch", "-q", "origin", &format!("+refs/heads/{default}:refs/remotes/origin/{default}")])
+        .map(drop)
+        .map_err(|e| format!("{e:#}"))
 }
 
 /// Whether `c` is in `git rev-list --first-parent origin/<default>`, read from the tip and stopped at `c`, so a `c`

@@ -2055,11 +2055,56 @@ fn advance_refuses_a_c_that_is_not_on_mains_first_parent_history() {
     assert!(out.contains("action=move"), "{out}");
     assert_eq!(remote_tip("green"), Some(head(&root, "merged")));
 
-    // Main unreadable (no origin/main): can't tell, so refused.
+    // Main unreadable (gone from origin, and from here): can't tell, so refused.
+    git(&bare, &["config", "receive.denyDeleteCurrent", "ignore"]);
+    git(&root, &["push", "-q", "origin", ":main"]);
     git(&root, &["update-ref", "-d", "refs/remotes/origin/main"]);
     let (_, out) = run("fresh");
     assert!(out.contains("action=refuse") && out.contains("can't tell"), "{out}");
     assert_eq!(remote_tip("fresh"), None);
+}
+
+/// A branch ref that is there but unreadable is an error, never "no branch": only a missing one is made.
+#[test]
+fn advance_does_not_take_an_unreadable_branch_for_no_branch() {
+    let root = repo("advance-unreadable");
+    let bare = root.with_file_name("advance-unreadable-origin.git");
+    let _ = std::fs::remove_dir_all(&bare);
+    std::fs::create_dir_all(&bare).expect("mkdir");
+    git(&bare, &["init", "-q", "--bare"]);
+    git(&root, &["remote", "add", "origin", bare.to_str().expect("UTF-8")]);
+    git(&root, &["checkout", "-q", "-B", "main"]);
+    git(&root, &["push", "-q", "origin", "main"]);
+    let tip = head(&root, "HEAD");
+    std::fs::write(root.join("commits.txt"), format!("{tip} 9 success\n")).expect("write");
+    let run = |branch: &str| release_plan(&root, &["advance", "--branch", branch, "--commits", "commits.txt"]);
+    let remote_has = |branch: &str| {
+        let out =
+            Command::new("git").args(["ls-remote", bare.to_str().expect("UTF-8"), &format!("refs/heads/{branch}")]).output().expect("git");
+        !out.stdout.is_empty()
+    };
+    let loose = |branch: &str| root.join(".git/refs/remotes/origin").join(branch);
+    std::fs::create_dir_all(loose("x").parent().expect("dir")).expect("mkdir");
+
+    // Garbage and empty: an error, nothing pushed.
+    for (branch, content) in [("garbage", "not a sha\n"), ("empty", "")] {
+        std::fs::write(loose(branch), content).expect("write ref");
+        let (code, out) = run(branch);
+        assert_eq!(code, Some(2), "{branch}: {out}");
+        assert!(!out.contains("action=create") && !remote_has(branch), "{branch}: {out}");
+        std::fs::remove_file(loose(branch)).expect("remove ref");
+    }
+    // Missing: made at C.
+    let (code, out) = run("fresh");
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("action=create") && remote_has("fresh"), "{out}");
+    // Packed (no loose file) and at C: read, nothing to do.
+    git(&root, &["fetch", "-q", "origin"]);
+    git(&root, &["pack-refs", "--all"]);
+    assert!(!loose("fresh").exists());
+    let (code, out) = run("fresh");
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("action=none"), "{out}");
 }
 
 /// The commands there were before `changelog`, unchanged, and `changelog`'s own.
