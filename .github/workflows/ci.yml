@@ -95,6 +95,8 @@ jobs:
       # A filter that matches no test fails the run.
       - run: cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"
         env:
+          # rustc's own warnings fail here, so that this doesn't hang on clippy.
+          CARGO_BUILD_WARNINGS: deny
           TEST: ${{ inputs.test }}
       # Run on itself, with the binary the tests just built. It only prints: release.yml publishes.
       - name: release-plan
@@ -113,6 +115,9 @@ jobs:
       # The example in the docs, and the library as its users get it: without `cli`.
       - if: ${{ !inputs.test }}
         run: cargo test --doc --locked --no-default-features --profile ci
+        env:
+          # rustc's own warnings fail here, so that this doesn't hang on clippy.
+          CARGO_BUILD_WARNINGS: deny
       # A version that isn't released yet must say what it does to the library's users: on a release's pull request, and
       # again before it is published. The step above fetched the tags.
       - name: Find the release to compare the library with
