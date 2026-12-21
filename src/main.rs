@@ -436,7 +436,7 @@ enum GatherCmd {
 #[derive(Subcommand)]
 enum ChangelogCmd {
     /// Every fragment is named `<slug>.<kind>.md` and written as `- ` bullets, nothing else is in `changelog.d/`, and
-    /// `CHANGELOG.md`, if there is one, has an Unreleased section `cut` can fold in.
+    /// `CHANGELOG.md`, if there is one, has an Unreleased section `cut` can fold in. Either may be missing, not both.
     Check,
     /// Move Unreleased's entries and the fragments' under a new `## [VERSION] - DATE`, and delete the fragments.
     Cut {
@@ -839,10 +839,14 @@ fn changelog(root: &Path, action: ChangelogCmd) -> anyhow::Result<ExitCode> {
     };
     match action {
         ChangelogCmd::Check => {
-            let dir = fragment_dir(root)?.with_context(|| format!("no changelog.d/ in {}", root.display()))?;
-            let mut found = fragments::check(&dir.fragments(), &dir.others());
+            // A repository that keeps only `CHANGELOG.md` gets the Unreleased check alone; one with neither has
+            // nothing to check, which is no pass.
+            let dir = fragment_dir(root)?;
+            let changelog = read_if_there(&root.join("CHANGELOG.md"))?;
+            ensure!(dir.is_some() || changelog.is_some(), "no changelog.d/ or CHANGELOG.md in {}", root.display());
+            let mut found = dir.map_or_else(Vec::new, |dir| fragments::check(&dir.fragments(), &dir.others()));
             // What `cut` would refuse in Unreleased, refused now rather than after the tag.
-            if let Some(text) = read_if_there(&root.join("CHANGELOG.md"))? {
+            if let Some(text) = changelog {
                 found.extend(fragments::check_unreleased(&text));
             }
             Ok(if found.is_empty() { ExitCode::SUCCESS } else { problems(&found.join("\n")) })

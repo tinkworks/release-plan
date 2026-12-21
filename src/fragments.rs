@@ -85,7 +85,8 @@ pub fn package_section(changelog: &str, version: &str, package: Option<&str>) ->
 
 /// Every problem `cut` would find in `CHANGELOG.md`'s Unreleased section, with the same words: not exactly one
 /// `## [Unreleased]` heading, a heading under it that isn't a kind's (`### Added`, …), or an entry above every such
-/// heading. Run with [`check`] on every pull request, so a release never stops at its changelog after its tag.
+/// heading, or a comment or code block there that is never closed or hides a release's heading. Run with [`check`] on
+/// every pull request, so a release never stops at its changelog after its tag.
 pub fn check_unreleased(changelog: &str) -> Vec<String> {
     match Unreleased::read(changelog) {
         Ok(unreleased) => unreleased.problems,
@@ -331,6 +332,13 @@ impl Unreleased {
         // Then the new section's heading would be in it, and so would every release after.
         if let Some((line, Kind::Body { open: true, .. })) = entry.body.last() {
             problems.push(format!("a comment or code block under Unreleased is never closed: {:?}", line.text));
+        }
+        // One that opens here and closes in an older release would fold that release in.
+        let hidden = |(line, kind): &&(Line, Kind)| {
+            matches!(kind, Kind::Body { plain: false, .. }) && changelog::would_end_an_entry(line.text, level)
+        };
+        if let Some((line, _)) = entry.body.iter().find(hidden) {
+            problems.push(format!("a comment or code block under Unreleased hides a release heading: {:?}", line.text));
         }
         groups.retain(|(k, _)| *k < KINDS.len());
         Ok(Unreleased { level, kinds_start, footer_start, groups, problems })
@@ -710,6 +718,27 @@ mod tests {
         assert_eq!(err, "unknown heading under Unreleased: \"### Notes \"");
     }
 
+    /// A comment or code block opened under Unreleased and closed inside an older release hides that release's
+    /// heading: cut would fold the release into the new section, so cut and check refuse it, with the same words.
+    #[test]
+    fn regression_106_a_block_from_unreleased_into_an_older_release_is_refused() {
+        let comment = "## [Unreleased]\n\n### Added\n\n- a\n<!-- todo\n\n## [0.1.0]\n\n- old -->\n";
+        let fence = "## [Unreleased]\n\n### Added\n\n- a\n\n```\n\n## [0.1.0] - 2026-01-01\n\n```sh\ncode\n```\n";
+        for (text, hidden) in [(comment, "## [0.1.0]"), (fence, "## [0.1.0] - 2026-01-01")] {
+            let want = format!("a comment or code block under Unreleased hides a release heading: {hidden:?}");
+            let got = cut(text, &[frag("b.fixed.md", "- Fix.\n")], &[], &v("0.2.0"), "2026-12-21").map_err(|e| e.to_string());
+            assert_eq!(got, Err(want.clone()), "{text:?}");
+            assert_eq!(check_unreleased(text), [want], "{text:?}");
+        }
+        // Closed under Unreleased, with no line a release's heading, it is an entry like any other.
+        let shell = "## [Unreleased]\n\n### Added\n\n- a\n\n```sh\n# install\n```\n<!--\n## Notes\n-->\n\n## [0.1.0]\n\n- old\n";
+        assert_eq!(check_unreleased(shell), Vec::<String>::new());
+        assert!(cut(shell, &[], &[], &v("0.2.0"), "2026-12-21").is_ok());
+        let flush = "## [Unreleased]\n\n### Added\n\n```sh\n# install\n## 1.1 notes\n```\n\n## [0.1.0]\n\n- old\n";
+        let want = "a comment or code block under Unreleased hides a release heading: \"## 1.1 notes\"";
+        assert_eq!(check_unreleased(flush), [want], "as deep and naming a release: where Unreleased ends can't be told");
+    }
+
     /// Random text and fragments, against a model written from the parts rather than parsed back from the text.
     mod props {
         use super::*;
@@ -832,7 +861,8 @@ mod tests {
         }
 
         /// A Keep a Changelog file as editors leave it: maybe a BOM, `\r\n` or `\n`, trailing spaces on headings,
-        /// entries with blank lines, paragraphs and fenced code that holds release headings, older releases in
+        /// entries with blank lines, paragraphs and fenced code that holds headings (a release's would be refused:
+        /// #106), older releases in
         /// several heading forms, and a footer of link definitions.
         fn generated(rng: &mut Rng) -> Generated {
             let eol = if rng.below(2) == 0 { "\n" } else { "\r\n" };
@@ -861,7 +891,7 @@ mod tests {
                         lines.extend([String::new(), "  A second paragraph.".into()]);
                     }
                     if rng.below(3) == 0 {
-                        lines.extend([String::new(), "```md".into(), "## [9.9.9]".into(), String::new(), "# 0.1.0".into(), "```".into()]);
+                        lines.extend([String::new(), "```md".into(), "### Fixed".into(), String::new(), "# Install".into(), "```".into()]);
                     }
                     lines.extend(std::iter::repeat_n(String::new(), rng.index(3)));
                     for line in &lines {

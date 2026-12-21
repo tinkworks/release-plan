@@ -150,6 +150,13 @@ pub(crate) fn entries<'a>(text: &'a str, target: Target<'_>, name: Option<&str>)
     found
 }
 
+/// Whether a line hidden in a comment or code block would, outside it, end an entry whose heading has `level` `#`s:
+/// a heading for a version, or one as deep that could be another release's. Such a block may have opened in one
+/// entry and closed in the next, so where the first ends can't be told.
+pub(crate) fn would_end_an_entry(line: &str, level: usize) -> bool {
+    heading(line).is_some_and(|(l, title)| heading_version(title, None).is_some() || (l == level && names_a_release(title)))
+}
+
 /// `Unreleased` or `[Unreleased]`, in any case, maybe followed by more.
 pub(crate) fn is_unreleased(title: &str) -> bool {
     let title = title.trim_start();

@@ -97,12 +97,13 @@ are, blank lines and code blocks too; only the kind headings are written again. 
 or after its last entry changes: Unreleased ends at the next release's heading in any form `--changelog` reads, the
 link definitions at the end of the file stay there, a byte order mark stays, and so do `\r\n` line ends. It refuses, and
 changes nothing, when a fragment is malformed, something else is in `changelog.d/`, an Unreleased entry isn't under a
-`### Added`-style heading for a kind (trailing spaces aside), a comment or code block there is never closed, the version
+`### Added`-style heading for a kind (trailing spaces aside), a comment or code block there is never closed or hides a release's heading, the version
 already has a section, or there is nothing to release.
 
 `changelog check` covers Unreleased too: when there is a `CHANGELOG.md`, it refuses what `cut` would refuse in it, with
-the same words. It runs on every pull request, so a heading `cut` can't fold in fails there, not in the release after
-the tag.
+the same words, with or without a `changelog.d/` (with neither it exits 2). A repository's CI has to run it on every
+pull request, as rust-build's template `changelog.yml` does: then a heading `cut` can't fold in fails there, not in the
+release after the tag.
 
 `section` reads the entry `--changelog` reads (`## [1.2.0] - date`, `# 1.2.0`, `### v1.2.0`, after the package's name
 in `Cargo.toml` too), to the next release's heading or one with fewer `#`, without headings in fenced code or comments
@@ -394,7 +395,7 @@ release-plan smoke --label 0.4.0 --version 0.4.0 --target x86_64-unknown-linux-g
 | --- | --- |
 | 0 | Decided, or the versions agree; also `refuse`, `wait` and `only=false` |
 | 1 | `check`: the versions disagree; `changelog check` or `cut`: a fragment or the changelog is refused |
-| 2 | Can't decide: a tag that isn't the version, a version that went down, with `--untagged` one below a version that is out, an earlier `Cargo.toml` that can't be read (unless the version now is already tagged), no merge base for `pr`, a `--build-path` that matches nothing, a shallow clone, a `--changelog` with no entry for the version or that can't be read, a `check` with nothing to compare, a commit list or a fact for `lock` that is missing or isn't right, a version at C that can't be read, a `bump` that can't be written, a `--binary-json` copy that can't be read, no `CHANGELOG.md` for `changelog cut` or `section`, no `changelog.d/` for `changelog check`, a fact `gather` reads from the API that can't be read or isn't right, a bump pull request `bump --open-pr` can't commit or open, a crates.io index lookup or cargo command `publish` runs that fails |
+| 2 | Can't decide: a tag that isn't the version, a version that went down, with `--untagged` one below a version that is out, an earlier `Cargo.toml` that can't be read (unless the version now is already tagged), no merge base for `pr`, a `--build-path` that matches nothing, a shallow clone, a `--changelog` with no entry for the version or that can't be read, a `check` with nothing to compare, a commit list or a fact for `lock` that is missing or isn't right, a version at C that can't be read, a `bump` that can't be written, a `--binary-json` copy that can't be read, no `CHANGELOG.md` for `changelog cut` or `section`, neither `changelog.d/` nor `CHANGELOG.md` for `changelog check`, a fact `gather` reads from the API that can't be read or isn't right, a bump pull request `bump --open-pr` can't commit or open, a crates.io index lookup or cargo command `publish` runs that fails |
 
 A push needs every tag, or a version that is already out would look new. `release-plan` refuses a shallow clone;
 in `actions/checkout`, set `fetch-depth: 0`. A pull request needs them only if its version differs from its merge

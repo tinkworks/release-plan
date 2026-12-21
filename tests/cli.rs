@@ -737,7 +737,10 @@ fn changelog_cut_folds_fragments_in_by_kind_and_deletes_them() {
     assert_eq!(std::fs::read_to_string(root.join("CHANGELOG.md")).expect("read"), before);
     assert!(root.join("changelog.d/x.misc.md").exists());
     std::fs::remove_dir_all(root.join("changelog.d")).expect("rm");
-    assert_eq!(run(&["changelog", "check"]).0, Some(2), "no changelog.d");
+    assert_eq!(run(&["changelog", "check"]), (Some(0), String::new(), String::new()), "CHANGELOG.md alone is checked");
+    std::fs::remove_file(root.join("CHANGELOG.md")).expect("rm");
+    let (code, _, err) = run(&["changelog", "check"]);
+    assert!(code == Some(2) && err.contains("no changelog.d/ or CHANGELOG.md"), "nothing to check: {err}");
 }
 
 /// #103: `changelog check`, on every pull request, refuses the Unreleased heading `cut` would refuse after the tag.
@@ -759,6 +762,12 @@ fn regression_103_changelog_check_refuses_what_cut_refuses_in_unreleased() {
     assert_eq!((code, err.as_str()), (Some(1), "release-plan: CHANGELOG.md has no '## [Unreleased]' heading\n"));
     write("CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n\n### Changed \n\n- pgmig moved\n");
     assert_eq!(run(&["changelog", "check"]), (Some(0), String::new(), String::new()), "a trailing space is no other heading");
+    // A repository with only CHANGELOG.md (pgmem's shape) gets the same refusal, not "no changelog.d/".
+    std::fs::remove_dir_all(root.join("changelog.d")).expect("rm");
+    write("CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n\n### License\n\n- FSL\n\n## [0.2.1] - 2026-12-01\n\n- old\n");
+    let (code, _, cut) = run(&["changelog", "cut", "0.2.2", "2026-12-21"]);
+    assert_eq!((code, cut.as_str()), (Some(1), "release-plan: unknown heading under Unreleased: \"### License\"\n"));
+    assert_eq!(run(&["changelog", "check"]), (Some(1), String::new(), cut), "without changelog.d/ too");
     std::fs::remove_dir_all(&root).expect("rm");
 }
 
