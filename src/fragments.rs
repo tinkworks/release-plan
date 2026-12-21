@@ -21,6 +21,7 @@
 use semver::Version;
 
 use crate::Error;
+use crate::changelog::{self, Kind, Line, Target};
 
 /// A fragment's kinds, in the order their headings come in a section.
 pub const KINDS: &[&str] = &["added", "changed", "deprecated", "removed", "fixed", "security"];
@@ -55,36 +56,41 @@ pub fn check(fragments: &[Fragment], others: &[&str]) -> Vec<String> {
     problems
 }
 
-/// The entries of the section whose heading starts `## [<version>]`, `Unreleased` too, without the heading or blank
-/// lines at either end: every line ends in a line break. Empty when there is no such section, or nothing in it. A
-/// section ends at the next `## [` heading.
+/// The entries of a version's section, `Unreleased` too, without the heading or blank lines at either end, as
+/// [`package_section`] reads them for a package with no name before its versions.
 pub fn section(changelog: &str, version: &str) -> String {
-    let start = format!("## [{version}]");
-    let mut out = String::new();
-    let (mut inside, mut blanks) = (false, 0);
-    for line in changelog.lines() {
-        if line.starts_with(&start) {
-            inside = true;
-            continue;
-        }
-        if line.starts_with("## [") {
-            inside = false;
-        }
-        if !inside {
-            continue;
-        }
-        if is_blank(line) {
-            // Kept only between lines, never before the first.
-            blanks += usize::from(!out.is_empty());
-            continue;
-        }
-        for _ in 0..std::mem::take(&mut blanks) {
-            out.push('\n');
-        }
-        out.push_str(line);
-        out.push('\n');
+    package_section(changelog, version, None)
+}
+
+/// The entries of a version's section, `Unreleased` too, without the heading, the blank lines at either end or the
+/// file's link definitions after it: every line ends in a line break, a blank one is empty. A section is what the
+/// changelog check (`--changelog`) reads as the version's entry: a heading of any level (`## [1.2.0] - date`,
+/// `# 1.2.0`, `### v1.2.0`, after `package`'s name too), up to the next release's heading or one with fewer `#`;
+/// headings in fenced code and comments are none. Empty when that check finds no entry.
+pub fn package_section(changelog: &str, version: &str, package: Option<&str>) -> String {
+    let parsed = Version::parse(version.strip_prefix('v').unwrap_or(version)).ok();
+    let target = match &parsed {
+        _ if changelog::is_unreleased(version) => Target::Unreleased,
+        Some(version) => Target::Version(version),
+        None => return String::new(),
+    };
+    let found = changelog::entries(changelog, target, package);
+    let Some(entry) = found.iter().find(|e| e.has_substance()) else {
+        return String::new();
+    };
+    let body = &entry.body[..entry.footer()];
+    let first = body.iter().position(|(line, _)| !is_blank(line.text)).unwrap_or(body.len());
+    body[first..].iter().map(|(line, _)| if is_blank(line.text) { "\n".to_owned() } else { format!("{}\n", line.text) }).collect()
+}
+
+/// Every problem `cut` would find in `CHANGELOG.md`'s Unreleased section, with the same words: not exactly one
+/// `## [Unreleased]` heading, a heading under it that isn't a kind's (`### Added`, …), or an entry above every such
+/// heading. Run with [`check`] on every pull request, so a release never stops at its changelog after its tag.
+pub fn check_unreleased(changelog: &str) -> Vec<String> {
+    match Unreleased::read(changelog) {
+        Ok(unreleased) => unreleased.problems,
+        Err(problem) => vec![problem],
     }
-    out
 }
 
 /// Whether a path counts as the changelog entry a change needs: `CHANGELOG.md` itself, or a fragment under
@@ -194,24 +200,25 @@ fn glob(pattern: &str, text: &str) -> bool {
 }
 
 /// The changelog with a new `## [<version>] - <date>` section under `## [Unreleased]`: Unreleased's own entries, then
-/// the fragments', by kind, each kind's in file-name order. Unreleased is left empty. The caller then deletes the
-/// fragments.
+/// the fragments', by kind, each kind's in file-name order. Unreleased's entries move as they are, blank lines and code
+/// included; only the kind headings are written again. Every other byte stays: what comes before the Unreleased
+/// heading, a comment above its first kind, and everything from the next release's heading or the file's closing link
+/// definitions on. A byte order mark and the file's line ends (`\r\n` too) are kept. Unreleased is left empty. The
+/// caller then deletes the fragments.
 ///
 /// # Errors
 ///
-/// When the changelog has no `## [Unreleased]` heading or more than one, already has the version, or has an entry
-/// under Unreleased that is not under a heading for a kind; when a fragment or anything in `others` has a problem
-/// ([`check`]); when there is nothing to release; or when the date isn't `YYYY-MM-DD`. Every problem is a line of the
-/// error.
+/// When the changelog has no `## [Unreleased]` heading or more than one, already has the version, or has a problem
+/// [`check_unreleased`] names; when a fragment or anything in `others` has a problem ([`check`]); when there is nothing
+/// to release; or when the date isn't `YYYY-MM-DD`. Every problem is a line of the error.
 pub fn cut(changelog: &str, fragments: &[Fragment], others: &[&str], version: &Version, date: &str) -> Result<String, Error> {
     let refuse = |problems: Vec<String>| Err(Error(problems.join("\n")));
-    let unreleased = changelog.lines().filter(|l| is_unreleased(l)).count();
-    if unreleased != 1 {
-        let many = if unreleased == 0 { "no" } else { "more than one" };
-        return refuse(vec![format!("CHANGELOG.md has {many} '## [Unreleased]' heading")]);
-    }
-    let heading = format!("## [{version}]");
-    if changelog.lines().any(|l| l.starts_with(&heading)) {
+    let unreleased = match Unreleased::read(changelog) {
+        Ok(unreleased) => unreleased,
+        Err(problem) => return refuse(vec![problem]),
+    };
+    let named = |kind: Kind| matches!(kind, Kind::Heading { title, flush: true, .. } if changelog::names_version(title, version, None));
+    if changelog::kinds(changelog).any(|(_, kind)| named(kind)) {
         return refuse(vec![format!("CHANGELOG.md already has a [{version}] section")]);
     }
     let bytes = date.as_bytes();
@@ -220,71 +227,154 @@ pub fn cut(changelog: &str, fragments: &[Fragment], others: &[&str], version: &V
         return refuse(vec![format!("the date `{date}` isn't YYYY-MM-DD")]);
     }
     let mut problems = check(fragments, others);
-    let body = assembled(&section(changelog, "Unreleased"), fragments, &mut problems);
+    problems.extend(unreleased.problems.iter().cloned());
     if !problems.is_empty() {
         return refuse(problems);
     }
+    let eol = match changelog.find('\n') {
+        Some(i) if changelog[..i].ends_with('\r') => "\r\n",
+        _ => "\n",
+    };
+    let body = unreleased.assembled(changelog, fragments, eol);
     if body.is_empty() {
         let nothing =
             format!("nothing under '## [Unreleased]' in CHANGELOG.md and no fragments in {DIR}/: add the user-visible changes first");
         return refuse(vec![nothing]);
     }
-    let mut out = String::new();
-    let mut skip = false;
-    for line in changelog.lines() {
-        if is_unreleased(line) {
-            out.push_str(&format!("{line}\n\n{heading} - {date}\n\n{body}\n\n"));
-            skip = true;
-            continue;
-        }
-        if skip && line.starts_with("## [") {
-            skip = false;
-        }
-        if !skip {
-            out.push_str(line);
-            out.push('\n');
-        }
+    let mut out = changelog[..unreleased.kinds_start].to_owned();
+    if !out.ends_with('\n') {
+        out.push_str(eol);
     }
+    if !ends_in_a_blank_line(&out) {
+        out.push_str(eol);
+    }
+    out.push_str(&format!("{} [{version}] - {date}{eol}{eol}{body}", "#".repeat(unreleased.level)));
+    let rest = &changelog[unreleased.footer_start..];
+    if rest.split('\n').next().is_some_and(|first| !is_blank(first)) {
+        out.push_str(eol);
+    }
+    out.push_str(rest);
     Ok(out)
 }
 
-/// Unreleased's entries by kind, its own then each fragment's, as the new section's body: no blank line at either end
-/// and no line break at the end. An entry that isn't under a heading for a kind is a problem: folding the fragments in
-/// would drop it.
-fn assembled(unreleased: &str, fragments: &[Fragment], problems: &mut Vec<String>) -> String {
-    let titles: Vec<String> = KINDS.iter().map(|k| format!("### {}{}", k[..1].to_ascii_uppercase(), &k[1..])).collect();
-    let mut under_heading = false;
-    for line in unreleased.lines() {
-        if line.starts_with("### ") {
-            if !titles.iter().any(|t| t == line) {
-                problems.push(format!("unknown heading under Unreleased: {line}"));
+/// The one Unreleased section, read as `cut` reads it.
+struct Unreleased {
+    /// Its heading's level; a kind's heading is one deeper.
+    level: usize,
+    /// Where its first heading for a kind starts, or its footer when it has none: what comes before stays.
+    kinds_start: usize,
+    /// Where its footer starts (blank lines and link definitions at its end, then the next release): from here on
+    /// stays.
+    footer_start: usize,
+    /// Each kind's entries as they are in the file, without blank lines at either end: the kind's index in
+    /// [`KINDS`], and the byte range. One without substance is left out.
+    groups: Vec<(usize, std::ops::Range<usize>)>,
+    /// What `cut` would refuse.
+    problems: Vec<String>,
+}
+
+impl Unreleased {
+    /// # Errors
+    ///
+    /// When there isn't exactly one `## [Unreleased]` heading.
+    fn read(changelog: &str) -> Result<Unreleased, String> {
+        let headings = changelog::kinds(changelog)
+            .filter(|(_, kind)| matches!(kind, Kind::Heading { title, flush: true, .. } if changelog::is_unreleased(title)))
+            .count();
+        let found = changelog::entries(changelog, Target::Unreleased, None);
+        let (1, [entry]) = (headings, &found[..]) else {
+            let many = if headings == 0 { "no" } else { "more than one" };
+            return Err(format!("CHANGELOG.md has {many} '## [Unreleased]' heading"));
+        };
+        let footer = entry.footer();
+        let footer_start = entry.body.get(footer).map_or(entry.body.last().map_or(entry.heading.end, |(l, _)| l.end), |(l, _)| l.start);
+        let body = &entry.body[..footer];
+        let level = entry.level;
+        let mut problems = Vec::new();
+        let mut groups = Vec::new();
+        let mut kinds_start = footer_start;
+        // The kind and the lines under the current kind's heading; `None` above the first.
+        let mut current: Option<(usize, Vec<&(Line, Kind)>)> = None;
+        let close = |current: Option<(usize, Vec<&(Line, Kind)>)>, groups: &mut Vec<_>| {
+            let Some((k, lines)) = current else { return };
+            let substance = lines.iter().any(|(_, kind)| matches!(kind, Kind::Body { substance: true, .. }));
+            let first = lines.iter().position(|(l, _)| !is_blank(l.text));
+            let last = lines.iter().rposition(|(l, _)| !is_blank(l.text));
+            if let (true, Some(first), Some(last)) = (substance, first, last) {
+                groups.push((k, lines[first].0.start..lines[last].0.end));
             }
-            under_heading = true;
-        } else if !is_blank(line) && !under_heading {
-            problems.push(format!("an Unreleased entry is not under a ### heading: {line}"));
-        }
-    }
-    let fragments = sorted(fragments);
-    let mut body = String::new();
-    for (this, title) in KINDS.iter().zip(&titles) {
-        let mut lines: Vec<&str> = Vec::new();
-        let mut inside = false;
-        for line in unreleased.lines() {
-            if line.starts_with("### ") {
-                inside = line == title;
-            } else if inside && !is_blank(line) {
-                lines.push(line);
+        };
+        for item in body {
+            let (line, kind) = item;
+            match kind {
+                Kind::Heading { level: l, title, .. } => {
+                    let k = KINDS.iter().position(|k| *l == level + 1 && title.trim_start() == title_of(k));
+                    if k.is_none() {
+                        problems.push(format!("unknown heading under Unreleased: {:?}", line.text));
+                    }
+                    if current.is_none() {
+                        kinds_start = line.start;
+                    }
+                    close(current.take(), &mut groups);
+                    current = Some((k.unwrap_or(usize::MAX), Vec::new()));
+                }
+                Kind::Body { substance, .. } => match &mut current {
+                    Some((_, lines)) => lines.push(item),
+                    None if *substance => {
+                        problems.push(format!("an Unreleased entry is not under a {} heading: {}", "#".repeat(level + 1), line.text));
+                    }
+                    None => {}
+                },
             }
         }
-        for fragment in fragments.iter().filter(|f| kind(f.name) == Some(*this)) {
-            lines.extend(fragment.text.lines().filter(|l| !is_blank(l)));
+        close(current, &mut groups);
+        // Then the new section's heading would be in it, and so would every release after.
+        if let Some((line, Kind::Body { open: true, .. })) = entry.body.last() {
+            problems.push(format!("a comment or code block under Unreleased is never closed: {:?}", line.text));
         }
-        if !lines.is_empty() {
-            body.push_str(&format!("{title}\n\n{}\n\n", lines.join("\n")));
-        }
+        groups.retain(|(k, _)| *k < KINDS.len());
+        Ok(Unreleased { level, kinds_start, footer_start, groups, problems })
     }
-    body.truncate(body.trim_end_matches('\n').len());
-    body
+
+    /// The new section's body: each kind's heading, then Unreleased's entries for it as they are, then each fragment's
+    /// (in file-name order), with no blank line at the start and a line end at the end. Empty when there is nothing.
+    fn assembled(&self, changelog: &str, fragments: &[Fragment], eol: &str) -> String {
+        let fragments = sorted(fragments);
+        let mut kinds = Vec::new();
+        for (k, this) in KINDS.iter().enumerate() {
+            let mut pieces = String::new();
+            for (_, range) in self.groups.iter().filter(|(g, _)| *g == k) {
+                pieces.push_str(&changelog[range.clone()]);
+                if !pieces.ends_with('\n') {
+                    pieces.push_str(eol);
+                }
+            }
+            for fragment in fragments.iter().filter(|f| kind(f.name) == Some(*this)) {
+                let lines: Vec<&str> = changelog::lines(fragment.text).map(|l| l.text).collect();
+                let first = lines.iter().position(|l| !is_blank(l)).unwrap_or(lines.len());
+                let last = lines.iter().rposition(|l| !is_blank(l)).map_or(first, |i| i + 1);
+                for line in &lines[first..last] {
+                    pieces.push_str(if is_blank(line) { "" } else { line });
+                    pieces.push_str(eol);
+                }
+            }
+            if !pieces.is_empty() {
+                kinds.push(format!("{} {}{eol}{eol}{pieces}", "#".repeat(self.level + 1), &title_of(this)[..]));
+            }
+        }
+        kinds.join(eol)
+    }
+}
+
+/// A kind's heading title: `Added` for `added`.
+fn title_of(kind: &str) -> String {
+    format!("{}{}", kind[..1].to_ascii_uppercase(), &kind[1..])
+}
+
+/// Whether the text's last line, before its final line end, is blank.
+fn ends_in_a_blank_line(text: &str) -> bool {
+    let text = text.strip_suffix('\n').map_or(text, |t| t.strip_suffix('\r').unwrap_or(t));
+    text.rsplit('\n').next().is_some_and(is_blank)
 }
 
 /// The fragments in file-name order, byte by byte.
@@ -306,16 +396,12 @@ fn kind(name: &str) -> Option<&'static str> {
 /// The first line that isn't blank is a `- ` bullet, and every other one is a bullet or indented by a space. Blank
 /// alone is not well written.
 fn well_written(text: &str) -> bool {
-    let mut lines = text.lines().filter(|l| !is_blank(l));
+    let mut lines = changelog::lines(text).map(|l| l.text).filter(|l| !is_blank(l));
     lines.next().is_some_and(|first| first.starts_with("- ")) && lines.all(|l| l.starts_with("- ") || l.starts_with(' '))
 }
 
 fn is_blank(line: &str) -> bool {
     line.trim().is_empty()
-}
-
-fn is_unreleased(line: &str) -> bool {
-    line.starts_with("## [Unreleased]")
 }
 
 #[cfg(test)]
@@ -372,7 +458,7 @@ mod tests {
         assert!(err.contains("changelog.d/x.misc.md: name it") && err.contains("changelog.d/y.fixed.md: write '- ' bullets"), "{err}");
         let notes = CHANGELOG.replace("## [Unreleased]\n", "## [Unreleased]\n\n### Notes\n\n- x\n");
         let err = cut(&notes, &[frag("z.fixed.md", "- z\n")], &[], &v("0.4.0"), "2026-12-14").unwrap_err().to_string();
-        assert!(err.contains("unknown heading under Unreleased: ### Notes"), "{err}");
+        assert!(err.contains("unknown heading under Unreleased: \"### Notes\""), "{err}");
         let loose = CHANGELOG.replace("## [Unreleased]\n", "## [Unreleased]\n\n- loose\n");
         let err = cut(&loose, &[], &[], &v("0.4.0"), "2026-12-14").unwrap_err().to_string();
         assert_eq!(err, "an Unreleased entry is not under a ### heading: - loose");
@@ -563,10 +649,78 @@ mod tests {
         }
     }
 
+    /// #101: `section` reads the headings `--changelog` reads, ends where its entry ends, and leaves out the footer.
+    #[test]
+    fn regression_101_section_reads_every_heading_the_changelog_check_reads() {
+        for (text, version, want) in [
+            ("# 1.55.0 (December 2026)\n\n### Fixed\n\n- It.\n\n# 1.54.0\n\n- Old.\n", "1.55.0", "### Fixed\n\n- It.\n"),
+            ("## 1.2.0\n\n- New.\n\n## 1.1.0\n- Old.\n", "1.2.0", "- New.\n"),
+            ("### v1.2.0\n- New.\n### v1.1.0\n- Old.\n", "1.2.0", "- New.\n"),
+            ("## [1.2.0]\n- New.\n# Older\n- Old.\n", "1.2.0", "- New.\n"),
+            (
+                "## [1.2.0]\n\n```toml\n## [package]\nname = \"x\"\n```\n\n## [1.1.0]\n- Old.\n",
+                "1.2.0",
+                "```toml\n## [package]\nname = \"x\"\n```\n",
+            ),
+            ("## [1.0.0]\n\n- First.\n\n[1.0.0]: https://example.invalid/v1.0.0\n", "1.0.0", "- First.\n"),
+        ] {
+            assert!(crate::changelog::has_entry(text, &v(version), None), "{text:?}");
+            assert_eq!(section(text, version), want, "{text:?}");
+        }
+    }
+
+    /// #102: `cut` moves Unreleased's entries as they are, ends Unreleased at any release heading, and leaves the
+    /// footer and every older release alone.
+    #[test]
+    fn regression_102_cut_keeps_entries_and_older_releases_byte_for_byte() {
+        let cases = [
+            (
+                "# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- It.\n\n  A second paragraph.\n\n  ```sh\n  a\n\n  b\n  ```\n\n## [0.1.0] - 2026-01-01\n\n- First.\n",
+                "# Changelog\n\n## [Unreleased]\n\n## [0.2.0] - 2026-12-21\n\n### Fixed\n\n- It.\n\n  A second paragraph.\n\n  ```sh\n  a\n\n  b\n  ```\n\n## [0.1.0] - 2026-01-01\n\n- First.\n",
+            ),
+            (
+                "## [Unreleased]\n\n### Fixed\n\n- New.\n\n## 0.1.0 - 2026-01-01\n\n### Added\n\n- Old.\n",
+                "## [Unreleased]\n\n## [0.2.0] - 2026-12-21\n\n### Fixed\n\n- New.\n\n## 0.1.0 - 2026-01-01\n\n### Added\n\n- Old.\n",
+            ),
+            (
+                "## [Unreleased]\n\n### Added\n\n- First.\n\n[Unreleased]: https://example.invalid/compare/HEAD\n",
+                "## [Unreleased]\n\n## [0.2.0] - 2026-12-21\n\n### Added\n\n- First.\n\n[Unreleased]: https://example.invalid/compare/HEAD\n",
+            ),
+            (
+                "## [Unreleased]\n\n### Changed\n\n- Set:\n\n```toml\n## [workspace]\n```\n\n## [0.1.0]\n- Old.\n",
+                "## [Unreleased]\n\n## [0.2.0] - 2026-12-21\n\n### Changed\n\n- Set:\n\n```toml\n## [workspace]\n```\n\n## [0.1.0]\n- Old.\n",
+            ),
+        ];
+        for (text, want) in cases {
+            assert_eq!(cut(text, &[], &[], &v("0.2.0"), "2026-12-21").map_err(|e| e.to_string()).as_deref(), Ok(want), "{text:?}");
+        }
+    }
+
+    /// #104: a BOM, a heading's trailing space and CRLF line ends are what the file already has, and stay so.
+    #[test]
+    fn regression_104_a_bom_trailing_spaces_and_crlf_are_kept() {
+        let text =
+            "\u{feff}# Changelog\r\n\r\n## [Unreleased]\r\n\r\n### Added \r\n\r\n- It.\r\n\r\n## [0.1.0] - 2026-01-01\r\n\r\n- First.\r\n";
+        let got = cut(text, &[frag("b.fixed.md", "- Fix.\n")], &[], &v("0.2.0"), "2026-12-21").map_err(|e| e.to_string());
+        let want = "\u{feff}# Changelog\r\n\r\n## [Unreleased]\r\n\r\n## [0.2.0] - 2026-12-21\r\n\r\n### Added\r\n\r\n- It.\r\n\r\n\
+                    ### Fixed\r\n\r\n- Fix.\r\n\r\n## [0.1.0] - 2026-01-01\r\n\r\n- First.\r\n";
+        assert_eq!(got.as_deref(), Ok(want));
+        assert_eq!(section("\u{feff}## [1.2.0]\n- It.\n", "1.2.0"), "- It.\n");
+        let err = cut("## [Unreleased]\n\n### Notes \n\n- x\n", &[], &[], &v("0.2.0"), "2026-12-21").unwrap_err().to_string();
+        assert_eq!(err, "unknown heading under Unreleased: \"### Notes \"");
+    }
+
     /// Random text and fragments, against a model written from the parts rather than parsed back from the text.
     mod props {
         use super::*;
         use crate::model::Rng;
+
+        /// The lines without blank ones at either end.
+        fn trimmed(lines: &[String]) -> Vec<String> {
+            let first = lines.iter().position(|l| !l.is_empty()).unwrap_or(lines.len());
+            let last = lines.iter().rposition(|l| !l.is_empty()).map_or(first, |i| i + 1);
+            lines[first..last].to_vec()
+        }
 
         /// A bullet, sometimes with a continuation line.
         fn entry(rng: &mut Rng, tag: &str) -> Vec<String> {
@@ -588,11 +742,16 @@ mod tests {
                     let k = rng.index(KINDS.len());
                     let kind = KINDS[k];
                     unreleased.push_str(&format!("### {}{}\n\n", kind[..1].to_ascii_uppercase(), &kind[1..]));
+                    // A kind's entries move as they are, blank lines between them too; those at either end go.
+                    let mut group: Vec<String> = Vec::new();
                     for _ in 0..=rng.below(2) {
                         let lines = entry(&mut rng, "own");
-                        unreleased.push_str(&format!("{}\n{}", lines.join("\n"), "\n".repeat(rng.index(2))));
-                        want[k].extend(lines);
+                        let blank = rng.index(2);
+                        unreleased.push_str(&format!("{}\n{}", lines.join("\n"), "\n".repeat(blank)));
+                        group.extend(lines);
+                        group.extend(std::iter::repeat_n(String::new(), blank));
                     }
+                    want[k].extend(trimmed(&group));
                 }
                 let mut files: Vec<(String, String, usize)> = Vec::new();
                 for i in 0..rng.below(6) {
@@ -607,7 +766,7 @@ mod tests {
                 let mut by_name = files.clone();
                 by_name.sort();
                 for (_, text, k) in &by_name {
-                    want[*k].extend(text.lines().filter(|l| !l.is_empty()).map(str::to_owned));
+                    want[*k].extend(trimmed(&text.lines().map(str::to_owned).collect::<Vec<_>>()));
                 }
                 let fragments: Vec<Fragment> = files.iter().map(|(n, t, _)| Fragment { name: n, text: t }).collect();
                 let older = "## [0.1.0] - 2026-01-01\n\n- first\n";
@@ -657,6 +816,177 @@ mod tests {
                 }
                 if let Ok(cut) = cut(&text, &[frag("a.fixed.md", "- f\n")], &[], &Version::new(2, 0, 0), "2026-12-15") {
                     assert!(section(&cut, "2.0.0").contains("- f\n"), "seed {seed}\n{text}");
+                }
+            }
+        }
+
+        /// A changelog as generated: what comes before Unreleased's first kind, Unreleased's kinds, what comes after
+        /// them, and what each kind holds (line ends `\n`, as `section` prints them).
+        struct Generated {
+            head: String,
+            kinds: String,
+            tail: String,
+            want: Vec<Vec<String>>,
+            older: Vec<String>,
+            eol: &'static str,
+        }
+
+        /// A Keep a Changelog file as editors leave it: maybe a BOM, `\r\n` or `\n`, trailing spaces on headings,
+        /// entries with blank lines, paragraphs and fenced code that holds release headings, older releases in
+        /// several heading forms, and a footer of link definitions.
+        fn generated(rng: &mut Rng) -> Generated {
+            let eol = if rng.below(2) == 0 { "\n" } else { "\r\n" };
+            let space = |rng: &mut Rng| if rng.below(3) == 0 { " " } else { "" };
+            let mut head = String::new();
+            if rng.below(3) == 0 {
+                head.push('\u{feff}');
+            }
+            head.push_str(&format!("# Changelog{eol}{eol}"));
+            if rng.below(3) == 0 {
+                head.push_str(&format!("<!-- ## [0.0.1] is a comment -->{eol}{eol}"));
+            }
+            head.push_str(&format!("## [Unreleased]{}{eol}{eol}", space(rng)));
+            if rng.below(3) == 0 {
+                head.push_str(&format!("<!-- Add entries under a kind. -->{eol}{eol}"));
+            }
+            let mut kinds = String::new();
+            let mut want: Vec<Vec<String>> = vec![Vec::new(); KINDS.len()];
+            for _ in 0..rng.below(4) {
+                let k = rng.index(KINDS.len());
+                kinds.push_str(&format!("### {}{}{eol}{}", title_of(KINDS[k]), space(rng), eol.repeat(1 + rng.index(2))));
+                let mut group: Vec<String> = Vec::new();
+                for _ in 0..=rng.below(2) {
+                    let mut lines = vec![format!("- own {}", rng.below(1000))];
+                    if rng.below(3) == 0 {
+                        lines.extend([String::new(), "  A second paragraph.".into()]);
+                    }
+                    if rng.below(3) == 0 {
+                        lines.extend([String::new(), "```md".into(), "## [9.9.9]".into(), String::new(), "# 0.1.0".into(), "```".into()]);
+                    }
+                    lines.extend(std::iter::repeat_n(String::new(), rng.index(3)));
+                    for line in &lines {
+                        kinds.push_str(&format!("{line}{eol}"));
+                    }
+                    group.extend(lines);
+                }
+                want[k].extend(trimmed(&group));
+            }
+            let mut tail = eol.to_owned();
+            let mut older = Vec::new();
+            for i in (0..rng.below(3)).rev() {
+                let forms = [
+                    format!("## [0.1.{i}] - 2026-01-01"),
+                    format!("## 0.1.{i}"),
+                    format!("## v0.1.{i} (2026-01-01)"),
+                    format!("# 0.1.{i}"),
+                ];
+                let heading = &forms[rng.index(forms.len())];
+                tail.push_str(&format!("{heading}{}{eol}{eol}### Added{eol}{eol}- old {i}{eol}{eol}", space(rng)));
+                older.push(format!("0.1.{i}"));
+            }
+            if rng.below(2) == 0 {
+                tail.push_str(&format!("[Unreleased]: https://example.invalid/compare/v0.1.0...HEAD{eol}"));
+            }
+            Generated { head, kinds, tail, want, older, eol }
+        }
+
+        /// `cut` changes no byte before Unreleased's first kind or after its last entry, keeps the BOM and the line
+        /// ends, and moves every entry as it is: `section` gives each kind's back, in order, after the fragments'.
+        #[test]
+        fn cut_changes_no_byte_outside_unreleased() {
+            for seed in 0..1000 {
+                let mut rng = Rng::new(seed);
+                let mut g = generated(&mut rng);
+                let text = format!("{}{}{}", g.head, g.kinds, g.tail);
+                assert_eq!(check_unreleased(&text), Vec::<String>::new(), "seed {seed}\n{text}");
+                let files: Vec<(String, String, usize)> = (0..rng.below(3))
+                    .map(|i| {
+                        let k = rng.index(KINDS.len());
+                        (format!("f{i}.{}.md", KINDS[k]), format!("- frag {i}\n  more\n\n- frag {i}b\n"), k)
+                    })
+                    .collect();
+                for (_, text, k) in &files {
+                    g.want[*k].extend(trimmed(&text.lines().map(str::to_owned).collect::<Vec<_>>()));
+                }
+                let fragments: Vec<Fragment> = files.iter().map(|(n, t, _)| Fragment { name: n, text: t }).collect();
+                let result = cut(&text, &fragments, &[], &Version::new(0, 2, 0), "2026-12-21");
+                let model: Vec<String> = KINDS
+                    .iter()
+                    .zip(&g.want)
+                    .filter(|(_, l)| !l.is_empty())
+                    .map(|(k, l)| format!("### {}\n\n{}\n", title_of(k), l.join("\n")))
+                    .collect();
+                if model.is_empty() {
+                    assert!(result.is_err(), "seed {seed}: nothing to release");
+                    continue;
+                }
+                let got = result.unwrap_or_else(|e| panic!("seed {seed}: {e}\n{text}"));
+                assert!(got.starts_with(&g.head) && got.ends_with(&g.tail), "seed {seed}\n{text:?}\n{got:?}");
+                if g.eol == "\r\n" {
+                    assert!(!got.replace("\r\n", "").contains('\n'), "seed {seed}: line ends kept\n{got:?}");
+                }
+                assert_eq!(section(&got, "0.2.0"), model.join("\n"), "seed {seed}\n{got}");
+                assert!(changelog::has_entry(&got, &Version::new(0, 2, 0), None), "seed {seed}");
+                assert_eq!(section(&got, "Unreleased"), "", "seed {seed}");
+                for version in &g.older {
+                    assert_eq!(section(&got, version), "### Added\n\n- old ".to_owned() + &version[4..] + "\n", "seed {seed}\n{got}");
+                }
+                assert!(check_unreleased(&got).is_empty(), "seed {seed}");
+                let again = cut(&got, &fragments, &[], &Version::new(0, 2, 0), "2026-12-22").unwrap_err().to_string();
+                assert!(again.contains("already has a [0.2.0]"), "seed {seed}: {again}");
+            }
+        }
+
+        /// Over random lines of headings (some with trailing spaces), fences, comments and footers, in `\n` or `\r\n`,
+        /// maybe after a BOM: the changelog check (`--changelog`, `tag`) finds an entry exactly when `section` (and so
+        /// `notes`) has one, and `changelog check` refuses exactly what `cut` refuses.
+        #[test]
+        fn check_section_and_cut_agree_on_which_headings_exist() {
+            let pieces = [
+                "## [Unreleased]",
+                "## [Unreleased] ",
+                "## Unreleased",
+                "### Added",
+                "### Added ",
+                "### Notes",
+                "#### Fixed",
+                "## [1.0.0] - 2026-01-01",
+                "# 1.0.0",
+                "### v1.0.0 ",
+                "## 0.9.0",
+                "## Notes",
+                "- a",
+                "  b",
+                "",
+                "   ",
+                "```",
+                "~~~",
+                "<!--",
+                "-->",
+                "[1.0.0]: https://example.invalid",
+                "---",
+                "x",
+            ];
+            for seed in 0..5000 {
+                let mut rng = Rng::new(seed);
+                let eol = if rng.below(2) == 0 { "\n" } else { "\r\n" };
+                let lines: Vec<&str> = (0..rng.below(14)).map(|_| pieces[rng.index(pieces.len())]).collect();
+                let bom = if rng.below(4) == 0 { "\u{feff}" } else { "" };
+                let text = format!("{bom}{}", lines.join(eol));
+                for version in ["1.0.0", "0.9.0", "2.0.0"] {
+                    let entry = changelog::has_entry(&text, &Version::parse(version).unwrap(), None);
+                    assert_eq!(entry, !section(&text, version).is_empty(), "seed {seed} {version}\n{text:?}");
+                }
+                let checked = check_unreleased(&text);
+                let cut = cut(&text, &[frag("a.fixed.md", "- f\n")], &[], &Version::new(2, 0, 0), "2026-12-21");
+                assert_eq!(checked.is_empty(), cut.is_ok(), "seed {seed}\n{text:?}\n{checked:?}");
+                match cut {
+                    Ok(cut) => {
+                        assert!(changelog::has_entry(&cut, &Version::new(2, 0, 0), None), "seed {seed}\n{cut:?}");
+                        assert!(section(&cut, "2.0.0").ends_with("### Fixed\n\n- f\n"), "seed {seed}\n{cut:?}");
+                        assert!(check_unreleased(&cut).is_empty(), "seed {seed}\n{cut:?}");
+                    }
+                    Err(e) => assert_eq!(e.to_string(), checked.join("\n"), "seed {seed}: the same words"),
                 }
             }
         }

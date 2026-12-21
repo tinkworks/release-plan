@@ -740,6 +740,28 @@ fn changelog_cut_folds_fragments_in_by_kind_and_deletes_them() {
     assert_eq!(run(&["changelog", "check"]).0, Some(2), "no changelog.d");
 }
 
+/// #103: `changelog check`, on every pull request, refuses the Unreleased heading `cut` would refuse after the tag.
+#[test]
+fn regression_103_changelog_check_refuses_what_cut_refuses_in_unreleased() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("changelog-check-unreleased");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("changelog.d")).expect("mkdir");
+    let write = |path: &str, text: &str| std::fs::write(root.join(path), text).expect("write");
+    let run = |args: &[&str]| release_plan_err(&root, args);
+    write("changelog.d/a.fixed.md", "- a fix\n");
+    write("CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n\n### Notes for users\n\n- pgmig moved\n\n## [0.2.1] - 2026-12-01\n\n- old\n");
+    let (code, _, cut) = run(&["changelog", "cut", "0.2.2", "2026-12-21"]);
+    assert_eq!(code, Some(1), "{cut}");
+    assert_eq!(run(&["changelog", "check"]), (Some(1), String::new(), cut.clone()), "the same refusal, before the tag");
+    assert_eq!(cut, "release-plan: unknown heading under Unreleased: \"### Notes for users\"\n");
+    write("CHANGELOG.md", "# Changelog\n\n## [0.2.1] - 2026-12-01\n\n- old\n");
+    let (code, _, err) = run(&["changelog", "check"]);
+    assert_eq!((code, err.as_str()), (Some(1), "release-plan: CHANGELOG.md has no '## [Unreleased]' heading\n"));
+    write("CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n\n### Changed \n\n- pgmig moved\n");
+    assert_eq!(run(&["changelog", "check"]), (Some(0), String::new(), String::new()), "a trailing space is no other heading");
+    std::fs::remove_dir_all(&root).expect("rm");
+}
+
 /// A fake `cargo` for `publish`: `metadata` prints the fixture, anything else is logged in `fake-cargo/calls.log`
 /// and succeeds, unless a `fail` fixture asks it not to. Returns the cargo script's path, for `$CARGO`.
 #[cfg(unix)]

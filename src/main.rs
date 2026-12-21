@@ -435,7 +435,8 @@ enum GatherCmd {
 
 #[derive(Subcommand)]
 enum ChangelogCmd {
-    /// Every fragment is named `<slug>.<kind>.md` and written as `- ` bullets, and nothing else is in `changelog.d/`.
+    /// Every fragment is named `<slug>.<kind>.md` and written as `- ` bullets, nothing else is in `changelog.d/`, and
+    /// `CHANGELOG.md`, if there is one, has an Unreleased section `cut` can fold in.
     Check,
     /// Move Unreleased's entries and the fragments' under a new `## [VERSION] - DATE`, and delete the fragments.
     Cut {
@@ -828,7 +829,7 @@ fn open_or_edit_pr(
     apicommit::pr_number_from_url(&created).context("open the bump pull request")
 }
 
-/// `changelog check`, `cut` and `section`. Problems with the fragments or the changelog go to stderr and exit 1.
+/// `changelog check`, `cut`, `section` and `need`. Problems with the fragments or the changelog go to stderr and exit 1.
 fn changelog(root: &Path, action: ChangelogCmd) -> anyhow::Result<ExitCode> {
     let problems = |lines: &str| {
         for line in lines.lines() {
@@ -839,7 +840,11 @@ fn changelog(root: &Path, action: ChangelogCmd) -> anyhow::Result<ExitCode> {
     match action {
         ChangelogCmd::Check => {
             let dir = fragment_dir(root)?.with_context(|| format!("no changelog.d/ in {}", root.display()))?;
-            let found = fragments::check(&dir.fragments(), &dir.others());
+            let mut found = fragments::check(&dir.fragments(), &dir.others());
+            // What `cut` would refuse in Unreleased, refused now rather than after the tag.
+            if let Some(text) = read_if_there(&root.join("CHANGELOG.md"))? {
+                found.extend(fragments::check_unreleased(&text));
+            }
             Ok(if found.is_empty() { ExitCode::SUCCESS } else { problems(&found.join("\n")) })
         }
         ChangelogCmd::Cut { version, date } => {
@@ -858,7 +863,8 @@ fn changelog(root: &Path, action: ChangelogCmd) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         ChangelogCmd::Section { version } => {
-            print!("{}", fragments::section(&read(&root.join("CHANGELOG.md"))?, &version));
+            let text = read(&root.join("CHANGELOG.md"))?;
+            print!("{}", fragments::package_section(&text, &version, package_name(root)?.as_deref()));
             Ok(ExitCode::SUCCESS)
         }
         ChangelogCmd::Need { shipped, not_shipped, labels, author, body, changed } => {
@@ -2028,7 +2034,9 @@ fn render_notes(root: &Path, tag: &str, rev: Option<&str>, install: Option<&Path
     let commits: Vec<(String, String)> =
         log.lines().filter_map(|line| line.split_once('\t')).map(|(short, subject)| (short.to_owned(), subject.to_owned())).collect();
     let changelog = changelog.map_or_else(|| PathBuf::from("CHANGELOG.md"), Path::to_path_buf);
-    let section = read_if_there(&root.join(&changelog))?.map_or_else(String::new, |text| fragments::section(&text, version));
+    let package = package_name(root)?;
+    let section = read_if_there(&root.join(&changelog))?
+        .map_or_else(String::new, |text| fragments::package_section(&text, version, package.as_deref()));
     let install = install.map(|path| read(&root.join(path))).transpose()?;
     print!("{}", notes::render(&notes::Notes { section: &section, prev: prev.as_deref(), commits: &commits, install: install.as_deref() }));
     Ok(ExitCode::SUCCESS)
@@ -2038,6 +2046,13 @@ fn stdin_text() -> anyhow::Result<String> {
     let mut text = String::new();
     std::io::stdin().read_to_string(&mut text).context("read stdin")?;
     Ok(text)
+}
+
+/// The package's name in `Cargo.toml`, which a changelog heading may put before the version, as `--changelog` reads it:
+/// `None` without a manifest or a `[package]` name.
+fn package_name(root: &Path) -> anyhow::Result<Option<String>> {
+    let Some(text) = read_if_there(&root.join("Cargo.toml"))? else { return Ok(None) };
+    manifest::name(&text).context("Cargo.toml")
 }
 
 fn read_if_there(path: &Path) -> anyhow::Result<Option<String>> {

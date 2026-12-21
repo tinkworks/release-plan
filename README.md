@@ -86,16 +86,28 @@ One file per user-visible change, `changelog.d/<slug>.<kind>.md`, so two pull re
 is not a fragment.
 
 ```bash
-release-plan changelog check                    # every fragment is named and written so, and nothing else is there
+release-plan changelog check                    # the fragments and CHANGELOG.md's Unreleased pass what cut checks
 release-plan changelog cut 1.2.0 2026-12-15     # at a release: fold them in under `## [1.2.0] - 2026-12-15`
 release-plan changelog section 1.2.0            # that version's entries, for the release notes
 ```
 
 `cut` moves the entries under `## [Unreleased]` and the fragments' under the new section, kind by kind (Unreleased's
-first, then the fragments' in file-name order), leaves Unreleased empty and deletes the fragments. It refuses, and
+first, then the fragments' in file-name order), leaves Unreleased empty and deletes the fragments. Entries move as they
+are, blank lines and code blocks too; only the kind headings are written again. Nothing before Unreleased's first kind
+or after its last entry changes: Unreleased ends at the next release's heading in any form `--changelog` reads, the
+link definitions at the end of the file stay there, a byte order mark stays, and so do `\r\n` line ends. It refuses, and
 changes nothing, when a fragment is malformed, something else is in `changelog.d/`, an Unreleased entry isn't under a
-`### Added`-style heading for a kind, the version already has a section, or there is nothing to release. `section`
-prints nothing for a version without a section; with no `CHANGELOG.md` it is an error.
+`### Added`-style heading for a kind (trailing spaces aside), a comment or code block there is never closed, the version
+already has a section, or there is nothing to release.
+
+`changelog check` covers Unreleased too: when there is a `CHANGELOG.md`, it refuses what `cut` would refuse in it, with
+the same words. It runs on every pull request, so a heading `cut` can't fold in fails there, not in the release after
+the tag.
+
+`section` reads the entry `--changelog` reads (`## [1.2.0] - date`, `# 1.2.0`, `### v1.2.0`, after the package's name
+in `Cargo.toml` too), to the next release's heading or one with fewer `#`, without headings in fenced code or comments
+and without the link definitions at the end of the file. It prints nothing for a version without an entry; with no
+`CHANGELOG.md` it is an error. `notes` reads the section the same way.
 
 `changelog need` asks the question a pull request's CI asks while the author has the context — does a change to
 shipped code say what changed for users? It reads the changed paths from stdin (or `--changed`), as `fragment.sh`

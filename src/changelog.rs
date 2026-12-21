@@ -8,47 +8,158 @@ use semver::Version;
 /// Fenced code and comments hold no headings.
 /// `name` is the package's, which may come before the version.
 pub(crate) fn has_entry(text: &str, version: &Version, name: Option<&str>) -> bool {
-    let mut fence: Option<&str> = None;
-    let mut in_comment = false;
-    // The level of the version's heading, while in its entry.
-    let mut entry: Option<usize> = None;
-    for line in text.lines() {
+    entries(text, Target::Version(version), name).iter().any(Entry::has_substance)
+}
+
+/// A line of the text: what it says, without its line break or, first, a byte order mark, and where it is in the
+/// text, its line break included.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Line<'a> {
+    pub(crate) text: &'a str,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+}
+
+/// The text's lines. A line ends at `\n` or `\r\n`; a BOM at the start is no part of the first.
+pub(crate) fn lines(text: &str) -> impl Iterator<Item = Line<'_>> {
+    let mut start = if text.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 };
+    std::iter::from_fn(move || {
+        let rest = text.get(start..).filter(|rest| !rest.is_empty())?;
+        let len = rest.find('\n').map_or(rest.len(), |i| i + 1);
+        let raw = &rest[..len];
+        let line = raw.strip_suffix('\n').map_or(raw, |l| l.strip_suffix('\r').unwrap_or(l));
+        let line = Line { text: line, start, end: start + len };
+        start += len;
+        Some(line)
+    })
+}
+
+/// What a line is, seen in order from the top: the one reading of headings every changelog command shares.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Kind<'a> {
+    /// A heading outside fences and comments: its level, its title without trailing whitespace, and whether it starts
+    /// the line (an indented one ends an entry but can't start one).
+    Heading { level: usize, title: &'a str, flush: bool },
+    /// Anything else: whether it is substance (not [`is_filler`]), whether it is plain text, outside a fence or a
+    /// comment, and whether one is still open after it.
+    Body { substance: bool, plain: bool, open: bool },
+}
+
+/// The fence or comment open at the current line.
+#[derive(Default)]
+struct Scanner<'a> {
+    fence: Option<&'a str>,
+    in_comment: bool,
+}
+
+impl<'a> Scanner<'a> {
+    fn kind(&mut self, line: &'a str) -> Kind<'a> {
         let mut trimmed = line.trim();
         // Four spaces before it make it code, unless the comment is already open.
-        if fence.is_none() && (in_comment || (trimmed.starts_with("<!--") && !line.starts_with("    "))) {
-            while in_comment || trimmed.starts_with("<!--") {
+        if self.fence.is_none() && (self.in_comment || (trimmed.starts_with("<!--") && !line.starts_with("    "))) {
+            while self.in_comment || trimmed.starts_with("<!--") {
                 let Some(end) = trimmed.find("-->") else {
-                    in_comment = true;
+                    self.in_comment = true;
                     trimmed = "";
                     break;
                 };
-                in_comment = false;
+                self.in_comment = false;
                 trimmed = trimmed[end + 3..].trim_start();
             }
-            if entry.is_some() && !is_filler(trimmed) {
-                return true;
-            }
-            continue;
+            return Kind::Body { substance: !is_filler(trimmed), plain: false, open: self.in_comment };
         }
-        if let Some(open) = fence {
+        if let Some(open) = self.fence {
             if trimmed.strip_prefix(open).is_some_and(|rest| rest.trim_start_matches(&open[..1]).is_empty()) {
-                fence = None;
+                self.fence = None;
             }
-        } else if let Some((level, title)) = heading(line) {
-            let named = heading_version(title, name);
-            if named.is_some() || entry.is_some_and(|e| level < e || (level == e && names_a_release(title))) {
-                // Indented, it ends an entry but can't start one.
-                entry = (line.starts_with('#') && named.as_ref() == Some(version)).then_some(level);
-            }
-            continue;
-        } else {
-            fence = opening_fence(line);
+            return Kind::Body { substance: !is_filler(trimmed), plain: false, open: self.fence.is_some() };
         }
-        if entry.is_some() && !is_filler(trimmed) {
-            return true;
+        if let Some((level, title)) = heading(line) {
+            return Kind::Heading { level, title: title.trim_end(), flush: line.starts_with('#') };
+        }
+        self.fence = opening_fence(line);
+        Kind::Body { substance: !is_filler(trimmed), plain: self.fence.is_none(), open: self.fence.is_some() }
+    }
+}
+
+/// Every line of the text with what it is.
+pub(crate) fn kinds(text: &str) -> impl Iterator<Item = (Line<'_>, Kind<'_>)> {
+    let mut scanner = Scanner::default();
+    lines(text).map(move |line| (line, scanner.kind(line.text)))
+}
+
+/// Whose entries to find.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Target<'a> {
+    /// A release's, for exactly this version.
+    Version(&'a Version),
+    /// The `Unreleased` heading's, bracketed or not.
+    Unreleased,
+}
+
+/// An entry: its heading's line and level, and the lines under it, each with what it is.
+#[derive(Debug)]
+pub(crate) struct Entry<'a> {
+    pub(crate) heading: Line<'a>,
+    pub(crate) level: usize,
+    pub(crate) body: Vec<(Line<'a>, Kind<'a>)>,
+}
+
+impl Entry<'_> {
+    /// Whether a line under it is substance.
+    pub(crate) fn has_substance(&self) -> bool {
+        self.body.iter().any(|(_, kind)| matches!(kind, Kind::Body { substance: true, .. }))
+    }
+
+    /// Where its footer starts: the blank lines and link definitions at its end, outside fences and comments, which
+    /// belong to the file rather than to this entry. As an index into `body`.
+    pub(crate) fn footer(&self) -> usize {
+        let footer = |(line, kind): &(Line, Kind)| {
+            matches!(kind, Kind::Body { substance: false, plain: true, .. })
+                && (line.text.trim().is_empty() || is_link_definition(line.text.trim()))
+        };
+        self.body.len() - self.body.iter().rev().take_while(|l| footer(l)).count()
+    }
+}
+
+/// The entries for `target`, in order: each from its heading to the next heading that ends it, as [`has_entry`]
+/// says.
+pub(crate) fn entries<'a>(text: &'a str, target: Target<'_>, name: Option<&str>) -> Vec<Entry<'a>> {
+    let mut found: Vec<Entry> = Vec::new();
+    let mut open = false;
+    for (line, kind) in kinds(text) {
+        if let Kind::Heading { level, title, flush } = kind {
+            let named = heading_version(title, name);
+            let ours = match target {
+                Target::Version(version) => named.as_ref() == Some(version),
+                Target::Unreleased => is_unreleased(title),
+            };
+            let current = found.last().filter(|_| open).map(|e| e.level);
+            if ours || named.is_some() || current.is_some_and(|e| level < e || (level == e && names_a_release(title))) {
+                open = flush && ours;
+                if open {
+                    found.push(Entry { heading: line, level, body: Vec::new() });
+                }
+                continue;
+            }
+        }
+        if let Some(entry) = found.last_mut().filter(|_| open) {
+            entry.body.push((line, kind));
         }
     }
-    false
+    found
+}
+
+/// `Unreleased` or `[Unreleased]`, in any case, maybe followed by more.
+pub(crate) fn is_unreleased(title: &str) -> bool {
+    let title = title.trim_start();
+    let title = title.strip_prefix('[').unwrap_or(title);
+    title.split(|c: char| c == ']' || c.is_whitespace()).next().is_some_and(|word| word.eq_ignore_ascii_case("unreleased"))
+}
+
+/// Whether a heading's title names exactly `version`, as an entry's heading would.
+pub(crate) fn names_version(title: &str, version: &Version, name: Option<&str>) -> bool {
+    heading_version(title, name).as_ref() == Some(version)
 }
 
 /// The marker that opens a code block here. Only at the start of the line: indented code, as in a
@@ -95,8 +206,13 @@ fn is_filler(line: &str) -> bool {
     let rule = |mark: char| line.chars().all(|c| c == mark || c.is_whitespace()) && line.chars().filter(|c| *c == mark).count() >= 3;
     line.is_empty()
         || ['-', '*', '_'].into_iter().any(rule)
-        || (line.starts_with('[') && line.contains("]:"))
+        || is_link_definition(line)
         || (line.starts_with("<a ") && line.ends_with("></a>") && line.matches('<').count() == 2)
+}
+
+/// `[1.2.0]: https://...`.
+fn is_link_definition(line: &str) -> bool {
+    line.starts_with('[') && line.contains("]:")
 }
 
 #[cfg(test)]
@@ -270,6 +386,13 @@ mod tests {
         for next in [" ## 1.1.0", "##\t1.1.0", "#", " # Older"] {
             assert!(!has(&format!("## 1.2.0\n\n{next}\n- Old.\n"), "1.2.0"), "{next:?}");
         }
+    }
+
+    /// #104: an editor's BOM doesn't hide the first heading.
+    #[test]
+    fn regression_104_a_bom_starts_no_line() {
+        assert!(has("\u{feff}## 1.2.0\n- It.\n", "1.2.0"));
+        assert!(has("\u{feff}## 1.2.0 \r\n- It.\r\n", "1.2.0"));
     }
 
     #[test]
