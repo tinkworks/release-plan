@@ -4,7 +4,7 @@ use std::fmt;
 
 use semver::Version;
 
-use crate::{Error, changelog};
+use crate::{Error, TagFormat, changelog};
 
 /// Which versions a push to the main branch releases.
 #[derive(Clone, Debug)]
@@ -95,22 +95,31 @@ pub struct Decision {
     pub why: String,
     /// The version it is about.
     pub version: Version,
+    /// Its tag, in the tag format decided with.
+    pub tag: String,
 }
 
 /// Said of a version that stays the same.
-fn unreleased(version: &Version, tagged: Option<bool>) -> String {
-    if tagged == Some(false) { format!(", and there is no v{version} tag here") } else { String::new() }
+fn unreleased(tag: &str, tagged: Option<bool>) -> String {
+    if tagged == Some(false) { format!(", and there is no {tag} tag here") } else { String::new() }
 }
 
 /// What a push to the main branch decides; a pull request asks what its merge would.
-fn push(version: &Version, before: Option<&Version>, tagged: Option<bool>, policy: &Policy) -> Result<(Mode, String), Error> {
+fn push(
+    version: &Version,
+    before: Option<&Version>,
+    tagged: Option<bool>,
+    policy: &Policy,
+    format: &TagFormat,
+) -> Result<(Mode, String), Error> {
     let same = before == Some(version);
+    let tag = format.name(version);
     if same && (tagged == Some(true) || matches!(policy, Policy::Raised)) {
         // A release that failed partway is finished by its own run, not by the next push.
-        return Ok((Mode::Skip, format!("the version is still {version}{}", unreleased(version, tagged))));
+        return Ok((Mode::Skip, format!("the version is still {version}{}", unreleased(&tag, tagged))));
     }
-    if tagged.ok_or_else(|| Error(format!("can't decide without knowing whether v{version} has a tag")))? {
-        return Ok((Mode::Skip, format!("v{version} already exists")));
+    if tagged.ok_or_else(|| Error(format!("can't decide without knowing whether {tag} has a tag")))? {
+        return Ok((Mode::Skip, format!("{tag} already exists")));
     }
     if let Some(before) = before
         && before > version
@@ -121,7 +130,7 @@ fn push(version: &Version, before: Option<&Version>, tagged: Option<bool>, polic
     if let Policy::Untagged { newest: Some(newest) } = policy
         && newest >= version
     {
-        return Err(Error(format!("{version} has no tag, but v{newest} is already out")));
+        return Err(Error(format!("{version} has no tag, but {} is already out", format.name(newest))));
     }
     let why = match before {
         _ if same => format!("{version} has no tag yet"),
@@ -131,7 +140,18 @@ fn push(version: &Version, before: Option<&Version>, tagged: Option<bool>, polic
     Ok((Mode::Release, why))
 }
 
-/// Decides what `event` releases when the manifest has `version`.
+/// Decides what `event` releases when the manifest has `version`, its tags named `v{version}`: [`decide_with`] the
+/// default [`TagFormat`].
+///
+/// # Errors
+///
+/// As [`decide_with`].
+pub fn decide(version: &Version, event: &Event, changelog: Option<&Changelog<'_>>) -> Result<Decision, Error> {
+    decide_with(version, event, changelog, &TagFormat::default())
+}
+
+/// Decides what `event` releases when the manifest has `version` and tags are named as `format` says. A pushed tag
+/// must be in the format, and the reasons and [`Decision::tag`] name tags in it.
 ///
 /// With a `changelog`, a release and a pull request that would release need an entry in it for the version.
 ///
@@ -139,15 +159,14 @@ fn push(version: &Version, before: Option<&Version>, tagged: Option<bool>, polic
 ///
 /// When the facts contradict each other or a needed one is missing: a tag that isn't the version, a version that went
 /// down, no entry in the changelog.
-pub fn decide(version: &Version, event: &Event, changelog: Option<&Changelog<'_>>) -> Result<Decision, Error> {
+pub fn decide_with(version: &Version, event: &Event, changelog: Option<&Changelog<'_>>, format: &TagFormat) -> Result<Decision, Error> {
     // Whether a release, now or once merged, needs its changelog entry.
     let mut releases = false;
     let (mode, why) = match event {
         // Publishing takes a tag or a push to main, never a button.
         Event::Manual => (Mode::DryRun, "started by hand".into()),
         Event::Tag { name } => {
-            let tag = name.strip_prefix('v').and_then(|v| Version::parse(v).ok());
-            let tag = tag.ok_or_else(|| Error(format!("tag `{name}` isn't vX.Y.Z")))?;
+            let tag = format.version(name).ok_or_else(|| Error(format!("tag `{name}` isn't {}", format.shape())))?;
             if tag != *version {
                 return Err(Error(format!("tag {name} doesn't match the version, {version}")));
             }
@@ -155,16 +174,16 @@ pub fn decide(version: &Version, event: &Event, changelog: Option<&Changelog<'_>
             (Mode::Release, format!("tag {name} was pushed"))
         }
         Event::Push { before, tagged, policy } => {
-            let decided = push(version, before.as_ref(), *tagged, policy)?;
+            let decided = push(version, before.as_ref(), *tagged, policy, format)?;
             releases = decided.0 == Mode::Release;
             decided
         }
         Event::PullRequest { release, build_change, before, tagged, policy } => {
-            let (merged, why) = push(version, before.as_ref(), *tagged, policy)?;
+            let (merged, why) = push(version, before.as_ref(), *tagged, policy, format)?;
             releases = merged == Mode::Release || *release;
             // Past the first arm, a version without a tag is the same as before. A workflow that
             // releases any version without one would release it on the merge.
-            let unreleased = unreleased(version, *tagged);
+            let unreleased = unreleased(&format.name(version), *tagged);
             match build_change {
                 _ if merged == Mode::Release => (Mode::DryRun, format!("merging this releases: {why}")),
                 _ if *release => (Mode::DryRun, format!("a release pull request{unreleased}")),
@@ -180,7 +199,7 @@ pub fn decide(version: &Version, event: &Event, changelog: Option<&Changelog<'_>
     {
         return Err(Error(format!("{} has no entry for {version}", c.name)));
     }
-    Ok(Decision { mode, why, version: version.clone() })
+    Ok(Decision { mode, why, version: version.clone(), tag: format.name(version) })
 }
 
 impl fmt::Display for Decision {
@@ -188,7 +207,7 @@ impl fmt::Display for Decision {
         writeln!(f, "mode={}", self.mode)?;
         writeln!(f, "why={}", self.why.replace(['\r', '\n'], " "))?;
         writeln!(f, "version={}", self.version)?;
-        writeln!(f, "tag=v{}", self.version)?;
+        writeln!(f, "tag={}", self.tag)?;
         writeln!(f, "prerelease={}", !self.version.pre.is_empty())
     }
 }
@@ -247,6 +266,31 @@ mod tests {
         for wrong in ["v1.2.4", "1.2.3", "v1.2", "v1.2.3-rc.1", "latest", "v01.2.3"] {
             assert_eq!(mode("1.2.3", tag(wrong)), None, "{wrong}");
         }
+    }
+
+    #[test]
+    fn the_tag_format_names_every_tag() {
+        let nushell = TagFormat::parse("{version}").unwrap();
+        let rustls = TagFormat::parse("v/{version}").unwrap();
+        let tag = |name: &str| Event::Tag { name: name.into() };
+        let with = |format: &TagFormat, version: &str, event: &Event| decide_with(&v(version), event, None, format);
+        assert_eq!(with(&nushell, "0.118.0", &tag("0.118.0")).unwrap().tag, "0.118.0");
+        assert_eq!(with(&rustls, "0.23.29", &tag("v/0.23.29")).unwrap().mode, Mode::Release);
+        assert_eq!(with(&nushell, "0.118.0-rc.1", &tag("0.118.0-rc.1")).unwrap().mode, Mode::Release);
+        assert_eq!(with(&nushell, "0.118.0", &tag("v0.118.0")).unwrap_err().to_string(), "tag `v0.118.0` isn't X.Y.Z");
+        assert_eq!(with(&rustls, "0.23.29", &tag("0.23.29")).unwrap_err().to_string(), "tag `0.23.29` isn't v/X.Y.Z");
+        assert_eq!(decide(&v("1.1.0"), &tag("1.1.0"), None).unwrap_err().to_string(), "tag `1.1.0` isn't vX.Y.Z");
+        let printed = with(&rustls, "0.23.29", &push(Some("0.23.28"), false)).unwrap().to_string();
+        assert!(printed.contains("\ntag=v/0.23.29\n"), "{printed}");
+        assert_eq!(with(&rustls, "0.23.29", &push(Some("0.23.28"), true)).unwrap().why, "v/0.23.29 already exists");
+        assert_eq!(
+            with(&nushell, "1.0.0", &pr(false, None, Some("1.0.0"), false)).unwrap().why,
+            "the pull request doesn't touch the release build, and there is no 1.0.0 tag here"
+        );
+        let err = with(&nushell, "1.1.0", &untagged(push(Some("1.1.0"), false), Some("1.2.0"))).unwrap_err();
+        assert_eq!(err.to_string(), "1.1.0 has no tag, but 1.2.0 is already out");
+        let unknown = Event::Push { before: Some(v("0.9.0")), tagged: None, policy: Policy::Raised };
+        assert_eq!(with(&nushell, "1.0.0", &unknown).unwrap_err().to_string(), "can't decide without knowing whether 1.0.0 has a tag");
     }
 
     #[test]

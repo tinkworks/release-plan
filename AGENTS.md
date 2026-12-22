@@ -13,6 +13,8 @@ Decides what a push, tag or pull request would release, before anything builds.
 - `src/advance.rs`: the branch kept at the newest green commit, fast-forward only (never backwards, never
   rewriting). No git.
 - `src/license.rs`: the SPDX license from the manifest, and its Homebrew line. No files.
+- `src/tag.rs`: how release tags are named (`--tag-format`, `v{version}` by default): a version's tag, a tag's
+  version, and the refusal when there are tags and none is in the format. No git.
 - `src/package.rs` (only with `cli`): the release archives' names and contents. No files.
 - `src/brew.rs`, `src/binstall.rs`, `src/preflight.rs`, `src/notes.rs`, `src/init.rs`, `src/release.rs` (only with
   `cli`): the Homebrew formula, the binstall metadata check, the release setup check, the release notes text, the

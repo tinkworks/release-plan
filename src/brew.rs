@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use semver::Version;
 
-use crate::Error;
 use crate::license::ruby_string;
+use crate::{Error, TagFormat};
 
 /// A formula's inputs.
 #[derive(Clone, Copy, Debug)]
@@ -245,9 +245,18 @@ pub fn formula(f: &Formula<'_>, sums: &str) -> Result<String, Error> {
 /// When a field of `f` isn't what it says, or can't stand in Ruby source as it is, or `brew style` would refuse the
 /// description.
 pub fn render(f: &Formula<'_>, archives: &Archives, readme: bool) -> Result<String, Error> {
+    render_with(f, archives, readme, &TagFormat::default())
+}
+
+/// [`render`], the release's download URLs under its tag named as `format` says.
+///
+/// # Errors
+///
+/// As [`render`].
+pub fn render_with(f: &Formula<'_>, archives: &Archives, readme: bool, format: &TagFormat) -> Result<String, Error> {
     check(f)?;
     let version = Version::parse(f.version).map_err(|e| Error(format!("the version {:?}: {e}", f.version)))?;
-    let base = format!("https://github.com/{}/releases/download/v{version}", f.repo);
+    let base = format!("https://github.com/{}/releases/download/{}", f.repo, format.name(&version));
     let source =
         |archive: &Archive, indent: &str| format!("{indent}url \"{base}/{}\"\n{indent}sha256 \"{}\"\n", archive.released, archive.sha);
     // Homebrew reads a release's version from the URL and calls a line for it redundant; a prerelease's it can misread.
@@ -425,6 +434,21 @@ mod tests {
 
     fn url(file: &str) -> String {
         format!("url \"https://github.com/tinkworks/rust-build/releases/download/v1.2.3/{file}\"")
+    }
+
+    #[test]
+    fn the_urls_are_under_the_tag_in_its_format() {
+        let f = rust_build();
+        let mut all = Sums::default();
+        all.add("test", SUMS).unwrap();
+        let archives = Archives::find(&f, &all, true).unwrap();
+        let default = render(&f, &archives, true).unwrap();
+        assert_eq!(render_with(&f, &archives, true, &TagFormat::default()).unwrap(), default);
+        assert!(default.contains("/releases/download/v1.2.3/rb-1.2.3-"), "{default}");
+        for (format, dir) in [("{version}", "/download/1.2.3/"), ("v/{version}", "/download/v/1.2.3/")] {
+            let got = render_with(&f, &archives, true, &TagFormat::parse(format).unwrap()).unwrap();
+            assert_eq!(got.matches(dir).count(), 4, "{format}: {got}");
+        }
     }
 
     /// Byte for byte the order and shape the tap's formulas have, with no `version` line and `livecheck` first.

@@ -7,14 +7,14 @@
 
 use semver::Version;
 
-use crate::Error;
+use crate::{Error, TagFormat};
 
 /// What the release is called.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
-    /// The tag, `vX.Y.Z`.
+    /// The tag, `vX.Y.Z` in the default tag format.
     pub tag: String,
-    /// The branch, `release/vX.Y.Z`.
+    /// The branch, `release/` and the tag.
     pub branch: String,
 }
 
@@ -25,7 +25,17 @@ pub struct Plan {
 ///
 /// When `tag_exists` or `branch_exists`. `version` is a semver one already, prerelease allowed.
 pub fn plan(version: &Version, tag_exists: bool, branch_exists: bool) -> Result<Plan, Error> {
-    let plan = Plan { tag: format!("v{version}"), branch: format!("release/v{version}") };
+    plan_with(version, &TagFormat::default(), tag_exists, branch_exists)
+}
+
+/// [`plan`], the tag named as `format` says and the branch `release/<tag>`.
+///
+/// # Errors
+///
+/// As [`plan`].
+pub fn plan_with(version: &Version, format: &TagFormat, tag_exists: bool, branch_exists: bool) -> Result<Plan, Error> {
+    let tag = format.name(version);
+    let plan = Plan { branch: format!("release/{tag}"), tag };
     if tag_exists {
         return Err(Error(format!("{} exists (tags are immutable)", plan.tag)));
     }
@@ -65,6 +75,14 @@ mod tests {
         assert_eq!(plan(&v("0.4.0"), false, false).unwrap(), Plan { tag: "v0.4.0".into(), branch: "release/v0.4.0".into() });
         assert_eq!(plan(&v("0.4.0-rc.1"), false, false).unwrap().tag, "v0.4.0-rc.1");
         assert!(plan(&v("0.4.0"), true, false).unwrap_err().to_string().contains("tags are immutable"));
+        let nushell = TagFormat::parse("{version}").unwrap();
+        assert_eq!(
+            plan_with(&v("0.118.0"), &nushell, false, false).unwrap(),
+            Plan { tag: "0.118.0".into(), branch: "release/0.118.0".into() }
+        );
+        let rustls = TagFormat::parse("v/{version}").unwrap();
+        assert_eq!(plan_with(&v("0.23.29"), &rustls, false, false).unwrap().branch, "release/v/0.23.29");
+        assert!(plan_with(&v("0.118.0"), &nushell, true, false).unwrap_err().to_string().starts_with("0.118.0 exists"));
         assert!(plan(&v("0.4.0"), false, true).unwrap_err().to_string().contains("already on origin"));
     }
 

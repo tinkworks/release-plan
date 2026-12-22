@@ -9,8 +9,8 @@ use clap::{Parser, Subcommand};
 use semver::Version;
 
 use release_plan::{
-    Changelog, Event, Policy, advance, apicommit, binstall, brew, bump, decide, fragments, gather, init, license, lock, manifest, notes,
-    package, pick, preflight, publish, release, scope,
+    Changelog, Event, Policy, TagFormat, advance, apicommit, binstall, brew, bump, decide_with, fragments, gather, init, license, lock,
+    manifest, notes, package, pick, preflight, publish, release, scope,
 };
 
 #[derive(Parser)]
@@ -31,9 +31,11 @@ struct Cli {
 /// `brew`'s flags.
 #[derive(clap::Args)]
 struct BrewArgs {
-    /// The release tag, `v1.2.3`; its version and URLs come from it.
+    /// The release tag, `v1.2.3`; its version and URLs come from it. It must be in `--tag-format`.
     #[arg(long)]
     tag: String,
+    #[command(flatten)]
+    tag_format: TagFormatArg,
     /// The repository, `owner/name`.
     #[arg(long)]
     repo: String,
@@ -74,6 +76,8 @@ enum Cmd {
     Tag {
         name: String,
         #[command(flatten)]
+        tag_format: TagFormatArg,
+        #[command(flatten)]
         changelog: ChangelogArg,
     },
     /// Commits were pushed to the main branch: release if they raised the version, or with `--untagged` if it has no tag.
@@ -83,6 +87,8 @@ enum Cmd {
         before: String,
         #[command(flatten)]
         untagged: UntaggedArg,
+        #[command(flatten)]
+        tag_format: TagFormatArg,
         #[command(flatten)]
         changelog: ChangelogArg,
     },
@@ -104,10 +110,15 @@ enum Cmd {
         #[command(flatten)]
         untagged: UntaggedArg,
         #[command(flatten)]
+        tag_format: TagFormatArg,
+        #[command(flatten)]
         changelog: ChangelogArg,
     },
     /// The workflow was started by hand: rehearse, whatever the version and the tags are.
-    Manual,
+    Manual {
+        #[command(flatten)]
+        tag_format: TagFormatArg,
+    },
     /// Check that the versions the workspace pins its own crates to, and those of these other manifests, are its own.
     Check { manifests: Vec<PathBuf> },
     /// Keep `--branch` at the newest green commit (C), fast-forward only: for consumers that can follow only a
@@ -143,6 +154,8 @@ enum Cmd {
         /// A full SHA C must contain, one of the commits listed.
         #[arg(long, value_name = "SHA")]
         require: Option<String>,
+        #[command(flatten)]
+        tag_format: TagFormatArg,
     },
     /// A release dispatched from main: what to do about the lock another run may hold.
     Lock {
@@ -208,6 +221,10 @@ enum Cmd {
     Gather {
         #[command(subcommand)]
         action: GatherCmd,
+        /// How release tags are named: `{version}` once, where the version goes, such as `{version}` or
+        /// `v/{version}`. Only tags named so are read, and when there are tags and none is named so, it is refused.
+        #[arg(long = "tag-format", value_name = "FORMAT", default_value = "v{version}", global = true)]
+        tag_format: TagFormat,
     },
     /// Crates.io publishing, decided: which workspace crates are publishable and pending. With none publishable
     /// every command is a no-op, so a release workflow runs this unconditionally.
@@ -267,6 +284,8 @@ enum Cmd {
         /// A manifest whose [package] version moves with the release, such as desktop/Cargo.toml. Repeatable.
         #[arg(long = "package-manifest", value_name = "PATH")]
         package_manifests: Vec<PathBuf>,
+        #[command(flatten)]
+        tag_format: TagFormatArg,
     },
     /// The one-time release setup: the workflow environments (instead of clicking through Settings), and the first
     /// crates.io publish (trusted publishing can't create a crate).
@@ -347,9 +366,11 @@ enum Cmd {
     },
     /// Release notes: the changelog section, the commits since the previous tag, and the install text given.
     Notes {
-        /// The release tag, `v1.2.3`.
+        /// The release tag, `v1.2.3`. It must be in `--tag-format`, and the previous tag is the nearest one in it.
         #[arg(long)]
         tag: String,
+        #[command(flatten)]
+        tag_format: TagFormatArg,
         /// The commit the notes are for; the tag when unset (a release PR's tag exists only once published).
         #[arg(long)]
         rev: Option<String>,
@@ -364,12 +385,14 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum InitCmd {
-    /// Create the `release` and `crates-io` environments, deployable only from `main` and `v*` tags, keeping any
-    /// reviewers and wait timer they have. Needs admin on the repository.
+    /// Create the `release` and `crates-io` environments, deployable only from `main` and tags in `--tag-format`
+    /// (`v*` for the default), keeping any reviewers and wait timer they have. Needs admin on the repository.
     Environments {
         /// The repository; `$GITHUB_REPOSITORY`, else `origin`.
         #[arg(long)]
         repo: Option<String>,
+        #[command(flatten)]
+        tag_format: TagFormatArg,
     },
     /// The first crates.io publish: publish the crates crates.io has never seen (a new version of one already
     /// there waits for the release), then print each crate's trusted-publisher page and the values to enter.
@@ -437,10 +460,11 @@ enum GatherCmd {
         #[arg(long, default_value_t = 60)]
         poll_seconds: u64,
     },
-    /// A release's tag `v<version>`: `tag-run=none` when there is none, else `commit=<target sha>` and
-    /// `tag-run=<run id|unknown>` (the run its annotation names, or unknown for a lightweight tag or one naming none).
+    /// A release's tag, `v<version>` in the default `--tag-format`: `tag-run=none` when there is none, else
+    /// `commit=<target sha>` and `tag-run=<run id|unknown>` (the run its annotation names, or unknown for a
+    /// lightweight tag or one naming none).
     Tag {
-        /// The version whose tag is read; the tag is `v<version>`.
+        /// The version whose tag is read, named as `--tag-format` says.
         #[arg(long, value_name = "VERSION")]
         version: semver::Version,
     },
@@ -492,6 +516,14 @@ struct UntaggedArg {
 }
 
 #[derive(clap::Args)]
+struct TagFormatArg {
+    /// How release tags are named: `{version}` once, where the version goes, such as `{version}` or `v/{version}`.
+    /// A command that reads the tags reads only those, and refuses when there are tags and none is named so.
+    #[arg(long = "tag-format", value_name = "FORMAT", default_value = "v{version}")]
+    format: TagFormat,
+}
+
+#[derive(clap::Args)]
 struct ChangelogArg {
     /// Refuse a release, or a pull request that would release, whose changelog has no entry for the version.
     #[arg(long = "changelog", value_name = "PATH")]
@@ -511,7 +543,7 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let root = cli.root.as_path();
     match cli.command {
-        Cmd::Pick { commits, highest, max_commits, max_hours, override_reason, require } => {
+        Cmd::Pick { commits, highest, max_commits, max_hours, override_reason, require, tag_format } => {
             let text = if commits.as_os_str() == "-" {
                 let mut text = String::new();
                 std::io::stdin().read_to_string(&mut text).context("read the commits from stdin")?;
@@ -531,7 +563,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 override_reason: override_reason.as_deref(),
                 require: require.as_deref(),
             };
-            let picked = pick::decide(&facts, |sha| -> anyhow::Result<Version> {
+            let picked = pick::decide_with(&facts, &tag_format.format, |sha| -> anyhow::Result<Version> {
                 version_at(root, sha)?.and_then(|v| v.context("no version")).with_context(|| format!("Cargo.toml at {sha}"))
             })?;
             print!("{picked}");
@@ -574,17 +606,21 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Cmd::Scope { base, head, binary_json } => only_versions(root, &base, &head, binary_json.as_deref()),
         Cmd::Changelog { action } => changelog(root, action),
-        Cmd::Gather { action } => gather_facts(root, action),
+        Cmd::Gather { action, tag_format } => gather_facts(root, action, &tag_format),
         Cmd::Publish { action, index } => publish_command(root, action, &index),
         Cmd::PublishCrate { name, version, api, token_url } => publish_crate(root, &name, &version, &api, token_url.as_deref()),
         Cmd::License { brew } => show_license(root, brew),
         Cmd::SetVersion { version, package_manifests } => set_version(root, &version, &package_manifests),
         Cmd::Brew(args) => render_brew(root, &args),
-        Cmd::Release { version, date, base, package_manifests } => release_pr(root, &version, date.as_deref(), &base, &package_manifests),
+        Cmd::Release { version, date, base, package_manifests, tag_format } => {
+            release_pr(root, &version, date.as_deref(), &base, &package_manifests, &tag_format.format)
+        }
         Cmd::Init { action } => run_init(root, action),
         Cmd::Preflight { level, index } => run_preflight(root, &level, &index),
         Cmd::Binstall { manifest, dist, label, bin, targets } => check_binstall(root, &manifest, &dist, &label, bin.as_deref(), &targets),
-        Cmd::Notes { tag, rev, install, changelog } => render_notes(root, &tag, rev.as_deref(), install.as_deref(), changelog.as_deref()),
+        Cmd::Notes { tag, rev, install, changelog, tag_format } => {
+            render_notes(root, &tag, rev.as_deref(), install.as_deref(), changelog.as_deref(), &tag_format.format)
+        }
         Cmd::Package { label, target, binary, files, out, prefix } => pack(root, &label, &target, &binary, &files, &out, &prefix),
         Cmd::Smoke { dist, label, version, target, prefix, work } => smoke(root, &dist, &label, &version, &target, &prefix, &work),
         command => release_event(root, command),
@@ -595,23 +631,25 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
 fn release_event(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
     let text = read(&root.join("Cargo.toml"))?;
     let version = manifest::version(&text).context("Cargo.toml")?;
-    let (event, changelog) = match command {
+    let (event, changelog, format) = match command {
         Cmd::Check { manifests } => return check(root, &version, &text, &manifests),
-        Cmd::Manual => (Event::Manual, ChangelogArg { path: None }),
-        Cmd::Tag { name, changelog } => (Event::Tag { name }, changelog),
-        Cmd::Push { before, untagged, changelog } => {
+        Cmd::Manual { tag_format } => (Event::Manual, ChangelogArg { path: None }, tag_format.format),
+        Cmd::Tag { name, tag_format, changelog } => (Event::Tag { name }, changelog, tag_format.format),
+        Cmd::Push { before, untagged, tag_format, changelog } => {
+            let format = tag_format.format;
             ensure_all_tags(root)?;
-            let policy = policy(root, &untagged)?;
-            let (before, tagged) = compare_with(root, &before, &version)?;
-            (Event::Push { before, tagged, policy }, changelog)
+            let policy = policy(root, &untagged, &format)?;
+            let (before, tagged) = compare_with(root, &before, &version, &format)?;
+            (Event::Push { before, tagged, policy }, changelog, format)
         }
-        Cmd::Pr { branch, base, build_paths, release_prefix, untagged, changelog } => {
-            let policy = policy(root, &untagged)?;
+        Cmd::Pr { branch, base, build_paths, release_prefix, untagged, tag_format, changelog } => {
+            let format = tag_format.format;
+            let policy = policy(root, &untagged, &format)?;
             // Not the base's tip: a branch that fell behind would look as if it undid what the base gained.
             let fork = git(root, &["merge-base", "--end-of-options", &base, "HEAD"])
                 .with_context(|| format!("can't find the merge base of `{base}` and HEAD"))?;
             let fork = fork.trim();
-            let (before, tagged) = compare_with(root, fork, &version)?;
+            let (before, tagged) = compare_with(root, fork, &version, &format)?;
             let changed = git(root, &["diff", "--name-only", "--no-renames", "-z", "--end-of-options", fork, "HEAD", "--"])?;
             let changed: Vec<&str> = changed.split_terminator('\0').collect();
             let build_change = changed.iter().find(|p| build_paths.iter().any(|b| covers(b, p))).map(|p| (*p).to_owned());
@@ -626,7 +664,8 @@ fn release_event(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
                 "--build-path matches nothing in HEAD or `{base}`: {} (a directory ends in `/`)",
                 unknown.join(", ")
             );
-            (Event::PullRequest { release: branch.starts_with(&release_prefix), build_change, before, tagged, policy }, changelog)
+            let release = branch.starts_with(&release_prefix);
+            (Event::PullRequest { release, build_change, before, tagged, policy }, changelog, format)
         }
         Cmd::Pick { .. }
         | Cmd::Advance { .. }
@@ -655,9 +694,9 @@ fn release_event(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
         Some(path) => {
             let package = manifest::name(&text).context("Cargo.toml")?;
             let (name, text) = (path.display().to_string(), read(&root.join(&path))?);
-            decide(&version, &event, Some(&Changelog { name: &name, text: &text, package: package.as_deref() }))?
+            decide_with(&version, &event, Some(&Changelog { name: &name, text: &text, package: package.as_deref() }), &format)?
         }
-        None => decide(&version, &event, None)?,
+        None => decide_with(&version, &event, None, &format)?,
     };
     print!("{decision}");
     Ok(ExitCode::SUCCESS)
@@ -965,11 +1004,11 @@ fn fragment_dir(root: &Path) -> anyhow::Result<Option<FragmentDir>> {
 /// printed or written, so a failed read leaves no half-answer behind; what can't be read is exit 2 naming it. The
 /// one exception is the owner run's status, which the workflow read as `unknown` when the run couldn't be read, and
 /// `lock` refuses on `unknown` either way.
-fn gather_facts(root: &Path, action: GatherCmd) -> anyhow::Result<ExitCode> {
+fn gather_facts(root: &Path, action: GatherCmd, format: &TagFormat) -> anyhow::Result<ExitCode> {
     let slug = repo_slug(root)?;
     let api = format!("repos/{slug}");
     match action {
-        GatherCmd::Lock { run } => gather_lock(root, &api, run),
+        GatherCmd::Lock { run } => gather_lock(root, &api, run, format),
         GatherCmd::Pick { tip, commits, require, max_commits, override_reason, wait_minutes, poll_seconds } => {
             let log = git(root, &["log", "--first-parent", "--max-count=200", "--format=%H %ct", "--end-of-options", &tip])
                 .with_context(|| format!("read main's history from `{tip}`"))?;
@@ -1007,8 +1046,12 @@ fn gather_facts(root: &Path, action: GatherCmd) -> anyhow::Result<ExitCode> {
                     break;
                 }
             }
-            let tags = gh(root, &["api", "--paginate", &format!("{api}/git/matching-refs/tags/v")]).context("read the tags")?;
-            let highest = gather::highest(&tags).context("read the tags")?;
+            let tags = gh(root, &["api", "--paginate", &tags_path(&api, format.prefix())]).context("read the tags")?;
+            let highest = gather::highest_in(&tags, format).context("read the tags")?;
+            if highest.is_none() {
+                // None in the format among those with its prefix: are there tags in another, or none at all?
+                format.newest(api_tags(root, &api)?.iter().map(String::as_str)).with_context(|| tag_format_hint(format))?;
+            }
             let highest = highest.map_or_else(|| "none".to_owned(), |v| v.to_string());
             let body = format!("{}\n", lines.join("\n"));
             if commits.as_os_str() == "-" {
@@ -1019,12 +1062,12 @@ fn gather_facts(root: &Path, action: GatherCmd) -> anyhow::Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        GatherCmd::Tag { version } => gather_tag(root, &api, &version),
+        GatherCmd::Tag { version } => gather_tag(root, &api, &version, format),
     }
 }
 
 /// `gather lock`: the facts `lock` decides from, and what the pick job needs to resume or release a lock.
-fn gather_lock(root: &Path, api: &str, run: u64) -> anyhow::Result<ExitCode> {
+fn gather_lock(root: &Path, api: &str, run: u64, format: &TagFormat) -> anyhow::Result<ExitCode> {
     let refs =
         gh(root, &["api", &format!("{api}/git/matching-refs/heads/release-in-progress")]).context("read the release-in-progress branch")?;
     let found = gather::find_ref(&refs, "refs/heads/release-in-progress").context("read the release-in-progress branch")?;
@@ -1051,9 +1094,7 @@ fn gather_lock(root: &Path, api: &str, run: u64) -> anyhow::Result<ExitCode> {
         Ok(text) => gather::run_status(&text).context("read the lock owner's run")?,
         Err(_) => "unknown".to_owned(),
     };
-    let tag_ref = format!("refs/tags/v{held}");
-    let refs = gh(root, &["api", &format!("{api}/git/matching-refs/tags/v{held}")]).context("read the version's tag")?;
-    let tag = match gather::find_ref(&refs, &tag_ref).context("read the version's tag")? {
+    let tag = match find_tag(root, api, &held, format)? {
         None => lock::Tag::Missing,
         Some(found) if found.object_type != "tag" => lock::Tag::Unnamed,
         Some(found) => {
@@ -1070,12 +1111,46 @@ fn gather_lock(root: &Path, api: &str, run: u64) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// `gather tag`: `v<version>`'s target commit and the run its annotation names.
-fn gather_tag(root: &Path, api: &str, version: &Version) -> anyhow::Result<ExitCode> {
-    let tag = format!("v{version}");
-    let want = format!("refs/tags/{tag}");
-    let refs = gh(root, &["api", &format!("{api}/git/matching-refs/tags/{tag}")]).context("read the version's tag")?;
-    let Some(found) = gather::find_ref(&refs, &want).context("read the version's tag")? else {
+/// The ref of `version`'s tag on GitHub, named as `format` says. `None` only when it isn't there and the tags say it
+/// isn't out: there are none, or some in the format and no other format's tag for it ([`TagFormat::tagged`]).
+fn find_tag(root: &Path, api: &str, version: &Version, format: &TagFormat) -> anyhow::Result<Option<gather::FoundRef>> {
+    let tag = format.name(version);
+    let refs = gh(root, &["api", &tags_path(api, &tag)]).context("read the version's tag")?;
+    if let Some(found) = gather::find_ref(&refs, &format!("refs/tags/{tag}")).context("read the version's tag")? {
+        return Ok(Some(found));
+    }
+    let all = api_tags(root, api)?;
+    let listed = format.tagged(version, all.iter().map(String::as_str)).with_context(|| tag_format_hint(format))?;
+    ensure!(!listed, "{tag} is among the tags, but reading it alone found nothing: run again");
+    Ok(None)
+}
+
+/// Every tag's name on GitHub, read when the tags with a format's prefix don't settle a question.
+fn api_tags(root: &Path, api: &str) -> anyhow::Result<Vec<String>> {
+    let text = gh(root, &["api", "--paginate", &tags_path(api, "")]).context("read the tags")?;
+    gather::tag_names(&text).context("read the tags")
+}
+
+/// The API path of the tags whose names start with `prefix`; with none, every tag. Bytes that a URL path would
+/// read otherwise are escaped.
+fn tags_path(api: &str, prefix: &str) -> String {
+    if prefix.is_empty() {
+        return format!("{api}/git/matching-refs/tags");
+    }
+    let mut path = format!("{api}/git/matching-refs/tags/");
+    for b in prefix.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/+".contains(&b) {
+            path.push(char::from(b));
+        } else {
+            path.push_str(&format!("%{b:02X}"));
+        }
+    }
+    path
+}
+
+/// `gather tag`: the version's tag's target commit and the run its annotation names.
+fn gather_tag(root: &Path, api: &str, version: &Version, format: &TagFormat) -> anyhow::Result<ExitCode> {
+    let Some(found) = find_tag(root, api, version, format)? else {
         println!("tag-run=none");
         return Ok(ExitCode::SUCCESS);
     };
@@ -1748,7 +1823,7 @@ fn sha256_of(path: &Path) -> anyhow::Result<String> {
 /// `init environments` and `init first-publish`: the one-time release setup.
 fn run_init(root: &Path, action: InitCmd) -> anyhow::Result<ExitCode> {
     match action {
-        InitCmd::Environments { repo } => {
+        InitCmd::Environments { repo, tag_format } => {
             let slug = match repo.as_deref() {
                 Some(repo) => gather::slug(repo).context("--repo")?,
                 None => repo_slug(root)?,
@@ -1775,7 +1850,7 @@ fn run_init(root: &Path, action: InitCmd) -> anyhow::Result<ExitCode> {
                             })
                             .collect()
                     });
-                for want in init::missing_policies(&have) {
+                for want in init::missing_policies_with(&have, &tag_format.format) {
                     let (kind, name) = want.split_once(' ').unwrap_or((want.as_str(), ""));
                     gh(
                         root,
@@ -1843,16 +1918,22 @@ fn run_init(root: &Path, action: InitCmd) -> anyhow::Result<ExitCode> {
 }
 
 /// `release`: the release pull request, step by step, in the order the shell did it.
-fn release_pr(root: &Path, version: &Version, date: Option<&str>, base: &str, package_manifests: &[PathBuf]) -> anyhow::Result<ExitCode> {
+fn release_pr(
+    root: &Path,
+    version: &Version,
+    date: Option<&str>,
+    base: &str,
+    package_manifests: &[PathBuf],
+    format: &TagFormat,
+) -> anyhow::Result<ExitCode> {
     ensure!(release::clean(&git(root, &["status", "--porcelain"])?), "working tree is not clean");
     git(root, &["fetch", "--quiet", "origin", base, "--tags"])?;
-    let tag = format!("v{version}");
+    let tag = format.name(version);
     let tag_ref = format!("refs/tags/{tag}");
-    let branch = format!("release/v{version}");
-    let tag_exists = git(root, &["rev-parse", "-q", "--verify", &tag_ref]).is_ok()
-        || !git(root, &["ls-remote", "--tags", "origin", &tag_ref])?.trim().is_empty();
+    let branch = format!("release/{tag}");
+    let tag_exists = tag_exists(root, version, format)? || !git(root, &["ls-remote", "--tags", "origin", &tag_ref])?.trim().is_empty();
     let branch_exists = !git(root, &["ls-remote", "--heads", "origin", &format!("refs/heads/{branch}")])?.trim().is_empty();
-    let plan = release::plan(version, tag_exists, branch_exists)?;
+    let plan = release::plan_with(version, format, tag_exists, branch_exists)?;
     git(root, &["switch", "--quiet", "-c", &plan.branch, &format!("origin/{base}")])?;
     write_versions(root, version, package_manifests)?;
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
@@ -1913,7 +1994,9 @@ fn cut_changelog(root: &Path, version: &Version, date: &str) -> anyhow::Result<(
 
 /// `brew`: render the formula from a release's checksums, and the manifest's license.
 fn render_brew(root: &Path, args: &BrewArgs) -> anyhow::Result<ExitCode> {
-    let version = args.tag.strip_prefix('v').context("--tag is vX.Y.Z")?;
+    let format = &args.tag_format.format;
+    let version = format.version(&args.tag).with_context(|| format!("--tag `{}` isn't {}", args.tag, format.shape()))?.to_string();
+    let version = version.as_str();
     let spdx = license::spdx(&read(&root.join("Cargo.toml"))?).context("Cargo.toml")?;
     let license_line = license::brew_line(&spdx);
     let class = args.class.clone().unwrap_or_else(|| brew::class_name(&args.repo));
@@ -1951,7 +2034,7 @@ fn render_brew(root: &Path, args: &BrewArgs) -> anyhow::Result<ExitCode> {
             ensure!(args.no_readme || brew::holds(&entries, "README.md"), "{file} doesn't hold README.md: pass --no-readme if none does");
         }
     }
-    let text = brew::render(&formula, &archives, !args.no_readme)?;
+    let text = brew::render_with(&formula, &archives, !args.no_readme, format)?;
     match &args.out {
         Some(path) => std::fs::write(root.join(path), text).with_context(|| format!("write {}", path.display()))?,
         None => print!("{text}"),
@@ -2080,11 +2163,20 @@ fn archive_entries(path: &Path) -> anyhow::Result<Vec<String>> {
 }
 
 /// `notes`: the changelog section, the commits since the previous tag, and the install text given.
-fn render_notes(root: &Path, tag: &str, rev: Option<&str>, install: Option<&Path>, changelog: Option<&Path>) -> anyhow::Result<ExitCode> {
-    let version = tag.strip_prefix('v').context("--tag is vX.Y.Z")?;
+fn render_notes(
+    root: &Path,
+    tag: &str,
+    rev: Option<&str>,
+    install: Option<&Path>,
+    changelog: Option<&Path>,
+    format: &TagFormat,
+) -> anyhow::Result<ExitCode> {
+    let version = format.version(tag).with_context(|| format!("--tag `{tag}` isn't {}", format.shape()))?.to_string();
+    let version = version.as_str();
+    // Tags in another format would leave the notes without the previous release: refused, not guessed.
+    format.newest(local_tags(root)?.iter().map(String::as_str)).with_context(|| tag_format_hint(format))?;
     let rev = rev.unwrap_or(tag);
-    let prev =
-        git(root, &["describe", "--tags", "--abbrev=0", "--match", "v*", &format!("{rev}^")]).ok().map(|text| text.trim().to_owned());
+    let prev = previous_tag(root, &format!("{rev}^"), format);
     let range = prev.as_ref().map_or_else(|| rev.to_owned(), |prev| format!("{prev}..{rev}"));
     let log = git(root, &["log", "--no-merges", "--format=%h%x09%s", &range])?;
     let commits: Vec<(String, String)> =
@@ -2096,6 +2188,29 @@ fn render_notes(root: &Path, tag: &str, rev: Option<&str>, install: Option<&Path
     let install = install.map(|path| read(&root.join(path))).transpose()?;
     print!("{}", notes::render(&notes::Notes { section: &section, prev: prev.as_deref(), commits: &commits, install: install.as_deref() }));
     Ok(ExitCode::SUCCESS)
+}
+
+/// The nearest tag in `format` that `rev` contains, as `git describe` finds it; `None` when there is none. A tag the
+/// glob matches that names no version (`vnext` for `v*`) is passed over, and the one behind it looked for.
+fn previous_tag(root: &Path, rev: &str, format: &TagFormat) -> Option<String> {
+    let glob = format.glob();
+    let mut skipped: Vec<String> = Vec::new();
+    loop {
+        let mut args = vec!["describe", "--tags", "--abbrev=0", "--match", glob.as_str()];
+        for name in &skipped {
+            args.extend(["--exclude", name.as_str()]);
+        }
+        args.push(rev);
+        let found = git(root, &args).ok()?.trim().to_owned();
+        if format.version(&found).is_some() {
+            return Some(found);
+        }
+        // Each pass excludes one more name, so this ends.
+        if skipped.contains(&found) {
+            return None;
+        }
+        skipped.push(found);
+    }
 }
 
 fn stdin_text() -> anyhow::Result<String> {
@@ -2206,29 +2321,29 @@ fn check(root: &Path, version: &Version, text: &str, manifests: &[PathBuf]) -> a
     Ok(if problems.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(1) })
 }
 
-fn policy(root: &Path, untagged: &UntaggedArg) -> anyhow::Result<Policy> {
+fn policy(root: &Path, untagged: &UntaggedArg, format: &TagFormat) -> anyhow::Result<Policy> {
     if !untagged.on {
         return Ok(Policy::Raised);
     }
     // Here the tag decides even while the version stays the same.
     ensure_all_tags(root)?;
-    let tags = git(root, &["tag", "--no-column", "--list", "v*"])?;
-    Ok(Policy::Untagged { newest: tags.lines().filter_map(|t| Version::parse(t.strip_prefix('v')?).ok()).max() })
+    let tags = local_tags(root)?;
+    Ok(Policy::Untagged { newest: format.newest(tags.iter().map(String::as_str)).with_context(|| tag_format_hint(format))? })
 }
 
 /// The version at `before`, and whether the current one has its tag. Without `--untagged`, which makes sure of the tags
 /// itself, they matter only to a version that changed, so one that didn't may have them unknown.
-fn compare_with(root: &Path, before: &str, version: &Version) -> anyhow::Result<(Option<Version>, Option<bool>)> {
+fn compare_with(root: &Path, before: &str, version: &Version, format: &TagFormat) -> anyhow::Result<(Option<Version>, Option<bool>)> {
     let found = version_at(root, before)?;
     if let Ok(Some(same)) = &found
         && same == version
     {
         // Without `--untagged`, only the reason mentions the tag here. A shallow clone may lack it, so don't call it missing there.
-        let tagged = if ensure_all_tags(root).is_ok() { Some(tag_exists(root, version)?) } else { None };
+        let tagged = if ensure_all_tags(root).is_ok() { Some(tag_exists(root, version, format)?) } else { None };
         return Ok((found?, tagged));
     }
     ensure_all_tags(root)?;
-    let tagged = tag_exists(root, version)?;
+    let tagged = tag_exists(root, version, format)?;
     // A version that is out is never released again, so what came before it doesn't matter.
     Ok((if tagged { found.unwrap_or(None) } else { found? }, Some(tagged)))
 }
@@ -2260,9 +2375,21 @@ fn ensure_all_tags(root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn tag_exists(root: &Path, version: &Version) -> anyhow::Result<bool> {
-    let tag = format!("v{version}");
-    Ok(git(root, &["tag", "--no-column", "--list", &tag])?.lines().any(|l| l == tag))
+/// Whether `version` has its tag here, refused when there are tags and none is in `format`, or when another format's
+/// tag names the version ([`TagFormat::tagged`]).
+fn tag_exists(root: &Path, version: &Version, format: &TagFormat) -> anyhow::Result<bool> {
+    let tags = local_tags(root)?;
+    format.tagged(version, tags.iter().map(String::as_str)).with_context(|| tag_format_hint(format))
+}
+
+/// Every tag's name here. `for-each-ref`, not `tag --list`, which `column.ui` may print several to a line.
+fn local_tags(root: &Path) -> anyhow::Result<Vec<String>> {
+    Ok(git(root, &["for-each-ref", "--format=%(refname:lstrip=2)", "refs/tags/"])?.lines().map(str::to_owned).collect())
+}
+
+/// The context of an error about the tags: the format they were read in.
+fn tag_format_hint(format: &TagFormat) -> String {
+    format!("--tag-format `{format}`")
 }
 
 fn read(path: &Path) -> anyhow::Result<String> {

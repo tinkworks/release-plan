@@ -1176,8 +1176,9 @@ fn fake_gh(root: &Path) -> PathBuf {
         *git/ref/heads/*) show ref.json ;;\n\
         *git/commits/*) show commit.json ;;\n\
         *matching-refs/heads/release-in-progress*) show refs-lock.json ;;\n\
+        *matching-refs/tags) show refs-all-tags.json ;;\n\
         *matching-refs/tags/v1.0.0*) show refs-tag.json ;;\n\
-        *matching-refs/tags/v*) show refs-tags.json ;;\n\
+        *matching-refs/tags/*) show refs-tags.json ;;\n\
         *) echo \"fake gh: unmatched: $*\" >&2; exit 1 ;;\n\
         esac\n";
     let gh = bin.join("gh");
@@ -1241,6 +1242,8 @@ fn gather_lock_reads_the_facts_lock_decides_from() {
     // `gather tag` reads the same annotated tag: its target commit and the run the annotation names.
     assert_eq!(run(&["gather", "tag", "--version", "1.0.0"]), (Some(0), format!("commit={tag_commit}\ntag-run=111\n"), String::new()));
     write("refs-tags.json", "[]\n");
+    // Missing, and every tag is read to tell that from a tag format that doesn't fit.
+    write("refs-all-tags.json", r#"[{"ref":"refs/tags/v1.0.0","object":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","type":"tag"}}]"#);
     assert_eq!(run(&["gather", "tag", "--version", "1.0.1"]), (Some(0), "tag-run=none\n".into(), String::new()));
 
     // An owner still running is refused by `lock`, and so is one that can't be read.
@@ -1493,18 +1496,19 @@ fn bump_open_pr_refuses_other_changes_and_commits_the_included_ones() {
 #[cfg(unix)]
 fn write_refs_tags(fx: &Path) {
     let sha = "e".repeat(40);
-    std::fs::write(
-        fx.join("refs-tags.json"),
-        format!(
-            r#"[{{"ref":"refs/tags/v1.0.0","object":{{"sha":"{sha}","type":"commit"}}}},{{"ref":"refs/tags/v1.1.0","object":{{"sha":"{sha}","type":"commit"}}}},{{"ref":"refs/tags/v-next","object":{{"sha":"{sha}","type":"commit"}}}}]"#
-        ),
-    )
-    .expect("write tags");
+    let tags = format!(
+        r#"[{{"ref":"refs/tags/v1.0.0","object":{{"sha":"{sha}","type":"commit"}}}},{{"ref":"refs/tags/v1.1.0","object":{{"sha":"{sha}","type":"commit"}}}},{{"ref":"refs/tags/v-next","object":{{"sha":"{sha}","type":"commit"}}}}]"#
+    );
+    for name in ["refs-tags.json", "refs-all-tags.json"] {
+        std::fs::write(fx.join(name), &tags).expect("write tags");
+    }
 }
 
 #[cfg(unix)]
 fn write_refs_tags_empty(fx: &Path) {
-    std::fs::write(fx.join("refs-tags.json"), "[]\n").expect("write tags");
+    for name in ["refs-tags.json", "refs-all-tags.json"] {
+        std::fs::write(fx.join(name), "[]\n").expect("write tags");
+    }
 }
 
 /// Runs the binary in `root` with `stdin` piped in; returns its exit code, stdout and stderr.
@@ -2276,4 +2280,259 @@ fn the_commands_are_listed() {
     );
     assert_eq!(commands(&["changelog", "--help"]), ["check", "cut", "section", "need", "help"]);
     assert_eq!(commands(&["gather", "--help"]), ["lock", "pick", "tag", "help"]);
+}
+
+/// Two commits, 1.0.0 then 1.1.0, each tagged with the names given (none for an empty list).
+fn tagged_repo(name: &str, first: &[&str], second: &[&str]) -> PathBuf {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("mkdir");
+    git(&root, &["init", "-q"]);
+    for (version, tags) in [("1.0.0", first), ("1.1.0", second)] {
+        set_version(&root, version);
+        for tag in tags {
+            git(&root, &["tag", tag]);
+        }
+    }
+    root
+}
+
+/// The exit code, the first two lines of stdout and stderr.
+fn decided(root: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let (code, out, err) = release_plan_err(root, args);
+    (code, out.lines().take(2).collect::<Vec<_>>().join(" "), err)
+}
+
+#[test]
+fn regression_109_a_release_tagged_in_another_format_is_not_released_again() {
+    // 1.1.0 is out, tagged `1.1.0` as nushell tags.
+    let root = tagged_repo("tag-format-nushell", &["1.0.0"], &["1.1.0"]);
+    let refused = |args: &[&str]| {
+        let (code, out, err) = decided(&root, args);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{args:?}: {err}");
+        assert!(err.contains("none is named `v{version}` (vX.Y.Z)") && err.contains("`1.0.0`"), "{args:?}: {err}");
+    };
+    // The default format reads no tag here: an error, never a second release.
+    refused(&["push", "--before", "HEAD^"]);
+    refused(&["push", "--untagged", "--before", "HEAD"]);
+    refused(&["pr", "--branch", "fix", "--base", "HEAD^"]);
+    refused(&["pr", "--untagged", "--branch", "fix", "--base", "HEAD"]);
+    let (code, _, err) = decided(&root, &["tag", "1.1.0"]);
+    assert_eq!(code, Some(2));
+    assert!(err.contains("tag `1.1.0` isn't vX.Y.Z"), "{err}");
+    // In its own format, it is released.
+    let nushell = |args: &[&str]| decided(&root, &[args, &["--tag-format", "{version}"]].concat());
+    assert_eq!(nushell(&["push", "--before", "HEAD^"]).1, "mode=skip why=1.1.0 already exists");
+    assert_eq!(nushell(&["push", "--untagged", "--before", "HEAD"]).1, "mode=skip why=the version is still 1.1.0");
+    assert_eq!(nushell(&["pr", "--untagged", "--branch", "fix", "--base", "HEAD"]).1.split(' ').next(), Some("mode=skip"));
+    let (code, out, err) = release_plan_err(&root, &["tag", "1.1.0", "--tag-format", "{version}"]);
+    assert_eq!(
+        (code, out.as_str()),
+        (Some(0), "mode=release\nwhy=tag 1.1.0 was pushed\nversion=1.1.0\ntag=1.1.0\nprerelease=false\n"),
+        "{err}"
+    );
+    // The next version is released under its tag in the format.
+    set_version(&root, "1.2.0");
+    let (code, out, _) = release_plan_err(&root, &["push", "--before", "HEAD^", "--tag-format", "{version}"]);
+    assert_eq!(code, Some(0));
+    assert!(out.starts_with("mode=release\n") && out.contains("\ntag=1.2.0\n"), "{out}");
+}
+
+#[test]
+fn a_tag_format_with_a_directory_reads_rustls_tags() {
+    let root = tagged_repo("tag-format-rustls", &["v/1.0.0"], &[]);
+    let rustls = |args: &[&str]| decided(&root, &[args, &["--tag-format", "v/{version}"]].concat());
+    assert_eq!(rustls(&["push", "--before", "HEAD^"]).1, "mode=release why=the version went from 1.0.0 to 1.1.0");
+    assert_eq!(rustls(&["push", "--before", "HEAD"]).1, "mode=skip why=the version is still 1.1.0, and there is no v/1.1.0 tag here");
+    assert_eq!(rustls(&["tag", "v/1.1.0"]).1, "mode=release why=tag v/1.1.0 was pushed");
+    assert_eq!(rustls(&["tag", "v1.1.0"]).0, Some(2));
+    git(&root, &["tag", "v/1.1.0"]);
+    assert_eq!(rustls(&["push", "--before", "HEAD^"]).1, "mode=skip why=v/1.1.0 already exists");
+    assert_eq!(decided(&root, &["push", "--before", "HEAD^"]).0, Some(2), "the default reads none of these");
+}
+
+#[test]
+fn a_repository_without_tags_releases_its_first_version_in_any_format() {
+    for format in ["v{version}", "{version}", "v/{version}"] {
+        let root = tagged_repo("tag-format-none", &[], &[]);
+        let (code, out, err) = release_plan_err(&root, &["push", "--before", "HEAD^", "--tag-format", format]);
+        assert_eq!(code, Some(0), "{format}: {err}");
+        let tag = format.replace("{version}", "1.1.0");
+        assert!(out.starts_with("mode=release\n") && out.contains(&format!("\ntag={tag}\n")), "{format}: {out}");
+        let (code, out, _) = decided(&root, &["push", "--untagged", "--before", "HEAD", "--tag-format", format]);
+        assert_eq!((code, out.as_str()), (Some(0), "mode=release why=1.1.0 has no tag yet"), "{format}");
+    }
+}
+
+#[test]
+fn tags_that_are_not_versions_are_not_read_and_alone_are_an_error() {
+    // Beside a tag in the format they change nothing.
+    let root = tagged_repo("tag-format-others", &["v1.0.0", "nightly", "vnext", "v01.0.0"], &[]);
+    for tag in ["latest", "v1.1"] {
+        git(&root, &["tag", tag]);
+    }
+    assert_eq!(decided(&root, &["push", "--before", "HEAD^"]).1, "mode=release why=the version went from 1.0.0 to 1.1.0");
+    assert_eq!(decided(&root, &["push", "--untagged", "--before", "HEAD"]).1, "mode=release why=1.1.0 has no tag yet");
+    // Alone they say nothing about what is out: refused, never taken for no release at all.
+    let root = tagged_repo("tag-format-only-others", &["nightly"], &[]);
+    let (code, out, err) = decided(&root, &["push", "--before", "HEAD^"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""));
+    assert!(err.contains("there are tags, such as `nightly`, but none is named `v{version}`"), "{err}");
+}
+
+#[test]
+fn two_formats_in_one_history_read_only_the_one_given() {
+    // v1.0.0 and v1.1.0 were released before the format became `{version}`.
+    let root = tagged_repo("tag-format-two", &["v1.0.0"], &["v1.1.0"]);
+    let nushell = |args: &[&str]| decided(&root, &[args, &["--tag-format", "{version}"]].concat());
+    // None in the new format yet.
+    assert_eq!(nushell(&["push", "--before", "HEAD"]).0, Some(2));
+    // One in each: the version that is out under the old one alone is refused, not released again.
+    git(&root, &["tag", "1.0.0", "HEAD^"]);
+    let (code, out, err) = nushell(&["push", "--before", "HEAD^"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""));
+    assert!(err.contains("there is no tag `1.1.0` here, but `v1.1.0` names 1.1.0 too"), "{err}");
+    assert_eq!(nushell(&["push", "--untagged", "--before", "HEAD"]).0, Some(2));
+    // Tagged in the new format too, it is out; and the next version is released in it.
+    git(&root, &["tag", "1.1.0"]);
+    assert_eq!(nushell(&["push", "--before", "HEAD^"]).1, "mode=skip why=1.1.0 already exists");
+    set_version(&root, "1.2.0");
+    assert_eq!(nushell(&["push", "--before", "HEAD^"]).1, "mode=release why=the version went from 1.1.0 to 1.2.0");
+    assert_eq!(nushell(&["push", "--untagged", "--before", "HEAD"]).1, "mode=release why=1.2.0 has no tag yet");
+}
+
+#[test]
+fn a_prerelease_has_its_tag_in_the_format() {
+    let root = tagged_repo("tag-format-pre", &["1.0.0"], &[]);
+    set_version(&root, "1.2.0-rc.1");
+    let args = ["push", "--before", "HEAD^", "--tag-format", "{version}"];
+    let (code, out, _) = release_plan_err(&root, &args);
+    assert_eq!(code, Some(0));
+    assert!(out.starts_with("mode=release\n") && out.ends_with("tag=1.2.0-rc.1\nprerelease=true\n"), "{out}");
+    git(&root, &["tag", "1.2.0-rc.1"]);
+    assert_eq!(decided(&root, &args).1, "mode=skip why=1.2.0-rc.1 already exists");
+    let (_, out, _) = release_plan_err(&root, &["manual", "--tag-format", "{version}"]);
+    assert!(out.ends_with("tag=1.2.0-rc.1\nprerelease=true\n"), "{out}");
+    set_version(&root, "1.2.0");
+    let untagged = ["push", "--untagged", "--before", "HEAD", "--tag-format", "{version}"];
+    assert_eq!(decided(&root, &untagged).1, "mode=release why=1.2.0 has no tag yet", "above its prerelease");
+}
+
+#[test]
+fn a_tag_format_git_would_refuse_is_refused() {
+    let root = tagged_repo("tag-format-bad", &["v1.0.0"], &[]);
+    for format in ["v{version}", "{version}", "v/{version}", "tool-v{version}", "{version}-final", "rel/{version}/x"] {
+        let name = format.replace("{version}", "1.1.0-rc.1+b.1");
+        let git_ok = Command::new("git").args(["check-ref-format", &format!("refs/tags/{name}")]).status().expect("git").success();
+        assert!(git_ok, "{format}");
+        assert_eq!(release_plan_err(&root, &["manual", "--tag-format", format]).0, Some(0), "{format}");
+    }
+    for (format, why) in [
+        ("release", "has no `{version}`"),
+        ("{version}-{version}", "more than once"),
+        ("v{ver}{version}", "a brace"),
+        ("v {version}", "a space"),
+        ("v..{version}", "`..`"),
+        ("v:{version}", "`:`"),
+        ("v~{version}", "`~`"),
+        ("v^{version}", "`^`"),
+        ("v?{version}", "`?`"),
+        ("v*{version}", "`*`"),
+        ("v[{version}", "`[`"),
+        ("v\\{version}", "`\\`"),
+        ("{version}.lock", "`.lock`"),
+        ("{version}/", "`/`"),
+        ("/{version}", "`/`"),
+        ("v//{version}", "`/`"),
+        ("{version}.", "a trailing `.`"),
+        (".{version}", "starts with `.`"),
+        ("-{version}", "starts with `-`"),
+    ] {
+        let name = format.replace("{version}", "1.1.0");
+        if !format.contains("{ver}") && format.matches("{version}").count() == 1 && format != "-{version}" {
+            let git_ok = Command::new("git").args(["check-ref-format", &format!("refs/tags/{name}")]).status().expect("git").success();
+            assert!(!git_ok, "git takes {name}, and so should release-plan");
+        }
+        let tag = format!("--tag={name}");
+        for args in [&["manual"][..], &["push", "--before", "HEAD^"], &["gather", "tag", "--version", "1.0.0"], &["notes", &tag]] {
+            let flag = format!("--tag-format={format}");
+            let (code, out, err) = release_plan_err(&root, &[args, &[flag.as_str()]].concat());
+            assert_eq!((code, out.as_str()), (Some(2), ""), "{format} {args:?}");
+            assert!(err.contains(why), "{format}: no {why:?} in {err}");
+        }
+    }
+}
+
+#[test]
+fn notes_find_the_previous_tag_in_the_format() {
+    let root = tagged_repo("tag-format-notes", &["1.0.0", "v9.0.0"], &["latest"]);
+    std::fs::write(root.join("x"), "x\n").expect("write");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "Add x"]);
+    let (code, out, err) = release_plan_err(&root, &["notes", "--tag", "1.1.0", "--rev", "HEAD", "--tag-format", "{version}"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.starts_with("## Changes since 1.0.0\n\n- Add x ("), "`latest` is nearer and isn't a version: {out}");
+    assert!(out.contains("- 1.1.0 (") && !out.contains("- 1.0.0 ("), "{out}");
+    let (code, _, err) = release_plan_err(&root, &["notes", "--tag", "1.1.0", "--rev", "HEAD"]);
+    assert_eq!(code, Some(2));
+    assert!(err.contains("--tag `1.1.0` isn't vX.Y.Z"), "{err}");
+    let only = tagged_repo("tag-format-notes-other", &["1.0.0"], &[]);
+    let (code, _, err) = release_plan_err(&only, &["notes", "--tag", "v1.1.0", "--rev", "HEAD"]);
+    assert_eq!(code, Some(2), "1.0.0 is in another format: the previous release can't be found");
+    assert!(err.contains("none is named `v{version}`"), "{err}");
+}
+
+#[test]
+fn pick_names_the_tag_in_the_format() {
+    let root = tagged_repo("tag-format-pick", &["1.0.0"], &[]);
+    std::fs::write(root.join("commits.txt"), format!("{} 100 success\n", head(&root, "HEAD"))).expect("write");
+    let tag = |args: &[&str]| {
+        let out = release_plan(&root, &[&["pick", "--commits", "commits.txt", "--highest", "1.0.0"], args].concat()).1;
+        out.lines().find(|l| l.starts_with("tag=")).map(str::to_owned)
+    };
+    assert_eq!(tag(&[]).as_deref(), Some("tag=v1.1.0"));
+    assert_eq!(tag(&["--tag-format", "{version}"]).as_deref(), Some("tag=1.1.0"));
+}
+
+#[cfg(unix)]
+#[test]
+fn gather_reads_the_tags_in_the_format() {
+    let root = tagged_repo("tag-format-gather", &[], &[]);
+    git(&root, &["remote", "add", "origin", "https://github.com/example/repo.git"]);
+    let bin = fake_gh(&root);
+    let path = PathBuf::from(format!("{}:/usr/bin:/bin", bin.display()));
+    let fx = root.join("fake-gh");
+    let run = |args: &[&str]| release_plan_with_path(&root, args, &path, &[]);
+    let sha = "e".repeat(40);
+    let refs = |names: &[&str]| {
+        let list: Vec<String> =
+            names.iter().map(|n| format!(r#"{{"ref":"refs/tags/{n}","object":{{"sha":"{sha}","type":"commit"}}}}"#)).collect();
+        format!("[{}]", list.join(","))
+    };
+    let write = |name: &str, text: &str| std::fs::write(fx.join(name), text).expect("write fixture");
+    std::fs::write(
+        fx.join(format!("verdict-{}.json", head(&root, "HEAD"))),
+        r#"{"workflow_runs":[{"status":"completed","conclusion":"success"}]}"#,
+    )
+    .expect("write verdict");
+    // GitHub has nushell's tags. With `{version}` the tags are all listed, with `v{version}` those starting with `v`.
+    write("refs-all-tags.json", &refs(&["0.117.0", "0.118.0", "latest"]));
+    write("refs-tags.json", "[]");
+    let pick = ["gather", "pick", "--commits", "-"];
+    let (code, out, err) = run(&[&pick[..], &["--tag-format", "{version}"]].concat());
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.ends_with("highest=0.118.0\n"), "{out}");
+    let (code, out, err) = run(&pick);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "a release out under another format is never `highest=none`");
+    assert!(err.contains("none is named `v{version}`"), "{err}");
+    // A missing tag is missing only when the tags say so.
+    let (code, out, err) = run(&["gather", "tag", "--version", "0.119.0", "--tag-format", "{version}"]);
+    assert_eq!((code, out.as_str()), (Some(0), "tag-run=none\n"), "{err}");
+    let (code, out, err) = run(&["gather", "tag", "--version", "1.0.0"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "v1.0.0 isn't there, and no tag is in the format: {err}");
+    // No tags at all: the first release.
+    write("refs-all-tags.json", "[]");
+    write("refs-tag.json", "[]");
+    assert_eq!(run(&pick).1.lines().last(), Some("highest=none"));
+    assert_eq!(run(&["gather", "tag", "--version", "1.0.0"]).1, "tag-run=none\n");
 }

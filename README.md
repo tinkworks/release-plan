@@ -55,6 +55,25 @@ maintains an old version. Pass it only where:
 - `pr` runs on the merge commit, with `--base HEAD^1`. On the branch itself, one that fell behind has a version that main
   has left.
 
+### Tag names
+
+Release tags are `vX.Y.Z` unless `--tag-format` says otherwise: `{version}` once, where the version goes, as in
+`--tag-format '{version}'` for tags like `0.118.0` or `--tag-format 'v/{version}'` for `v/0.23.29`. Every command that
+reads or makes a tag takes it: `tag`, `push`, `pr`, `manual`, `pick`, `gather`, `release`, `notes`, `brew` and
+`init environments`. A tag names a version only when it is the format with a version in it, as semver writes it,
+prerelease and build metadata too (`1.2.0-rc.1`). Other tags, such as `nightly`, `v1.2`, or `1.2.0` under the default,
+are not read.
+
+A format that doesn't fit the repository would make every released version look new. So a command that reads the tags
+exits 2 when there are tags and none is in the format. One that looks for the version's tag (`push`, `pr`, `release`,
+`gather lock` and `gather tag`) also exits 2 when that tag is missing but a tag named `X.Y.Z` or `vX.Y.Z` names the same
+version: it may be out under another format. When you change the format, tag the newest release
+in the new one too. A repository with no tags at all releases its first version in any format.
+
+A format without `{version}`, with it twice or with another brace, one that makes tag names git refuses (a space,
+`~ ^ : ? * [ \`, `..`, `@{`, a control character, a part that starts with `.` or ends with `.lock`, a `/` at either end
+or doubled, a trailing `.`), or one that starts with `-`, is refused with exit 2.
+
 A pull request is compared with its merge base with `--base`, not the base's tip, and asks what the push to main would
 decide once it is merged: a version that went up and has no tag rehearses, whatever the branch is called, and one that
 went down to a version with no tag is an error now, before the merge.
@@ -313,10 +332,15 @@ prints the facts `lock` and `pick` take, nothing more:
   checks — as the release workflow waited before walking. It stops at the first green one once a `--require`d commit
   has been listed, and, with no `--override`, one past `--max-commits` — `pick`'s window — so the list it writes is
   the list `pick` judges. The lines go to `--commits` (`-` is stdout, with `highest=` after them); `highest=` is the
-  highest `X.Y.Z` version that has a tag, or `none`.
-- `gather tag` reads `v<version>`: `tag-run=none` when there is no tag; otherwise `commit=<target sha>` and
+  highest `X.Y.Z` version that has a tag in `--tag-format`, or `none`.
+- `gather tag` reads the version's tag, `v<version>` unless `--tag-format` says otherwise: `tag-run=none` when there is
+  no tag; otherwise `commit=<target sha>` and
   `tag-run=<run id>` when it is annotated with a first line `release: run <id>`, or `tag-run=unknown` for a
   lightweight tag or one that names no run.
+
+When the version's tag isn't there (`gather lock`, `gather tag`), or `gather pick` finds no `X.Y.Z` tag in
+`--tag-format` among the tags that start as the format does, `gather` reads every tag, and refuses as
+[Tag names](#tag-names) says.
 
 `gather` writes nothing to GitHub. Taking and deleting the lock, and re-running a run's jobs, stay the workflow's;
 only the reads moved. A read that fails, or an answer that isn't the shape the API gives, is exit 2 naming what
@@ -373,7 +397,7 @@ release-plan preflight error|warning         # the setup a release needs, checke
 release-plan brew --tag v0.4.0 --repo o/r --sums dist --desc "…" --binary rb [--no-intel-mac] [--no-readme] [--out f.rb]
 release-plan binstall --manifest apps/rb/Cargo.toml --dist dist --label 0.4.0 [--targets …]
 release-plan notes --tag v0.4.0 [--rev <sha>] [--install install.md] [--changelog CHANGELOG.md]
-release-plan init environments        # release and crates-io, deployable only from main and v* tags
+release-plan init environments        # release and crates-io, deployable only from main and v* tags (--tag-format)
 release-plan init first-publish       # the crates crates.io has never seen, then the trusted-publisher steps
 release-plan package --label 0.4.0 --target x86_64-unknown-linux-gnu --binary target/release/release-plan --file README.md
 release-plan smoke --label 0.4.0 --version 0.4.0 --target x86_64-unknown-linux-gnu
@@ -382,15 +406,15 @@ release-plan smoke --label 0.4.0 --version 0.4.0 --target x86_64-unknown-linux-g
 - `license` reads root `Cargo.toml`'s `[workspace.package]` (or `[package]`) license, the one place it is chosen. `--brew` writes `license "MIT"`, or `license any_of: [...]` for a choice.
 - `set-version` writes the version (a prerelease too, unlike the bump after a release) into `[workspace.package]` or `[package]`, pins every internal path dependency exactly `=VERSION`, and does the same in each `--package-manifest`. It checks its own work and fails naming what disagrees.
 - `preflight` fails (exit 1) at `error` for a publishable crate crates.io has never seen, and always warns for a missing `release` (or `crates-io`) environment: GitHub would create it without the deployment rules that keep it to `main` and `v*`. Secrets can't be read with the workflow token, so none are checked. `--index` as for `publish`.
-- `brew` renders the Homebrew formula from a release's checksums, in the order `brew style` wants and without the `version` line that `brew audit --strict` calls redundant (a prerelease keeps the line). It writes the formula to stdout or `--out` and nothing else: it has no network access and takes no token, and pushing to a tap stays the workflow's.
+- `brew` renders the Homebrew formula from a release's checksums, in the order `brew style` wants and without the `version` line that `brew audit --strict` calls redundant (a prerelease keeps the line). It writes the formula to stdout or `--out` and nothing else: it has no network access and takes no token, and pushing to a tap stays the workflow's. `--tag` must be in `--tag-format`, and the download URLs are under it.
   - `--sums` is a checksum file, or the directory with the release's files, where it reads `SHA256SUMS` and every `*.sha256`. Repeat it for more; two sources that disagree are refused. In a directory, the archives the formula names are also checked, if they are there: their SHA-256, and that they hold the binary and README.md.
   - The archives are `<binary>-<version>-<target>.tar.gz`, `<binary>-v<version>-<target>.tar.gz` or `<binary>-<target>-v<version>.tar.gz`. For Linux it takes the musl one, which runs whatever the glibc, and the glibc one if there is no other. A system without an archive, or with two that differ only in how they are named, is refused. `--no-intel-mac` says that the release has none for Intel Macs, `--no-readme` that the archives have no README.md.
   - The class defaults from the repository name and the homepage to its URL. `--desc` has to pass `brew style`'s rules, all but the one against emojis, and the license has to be one SPDX id or a choice (`OR`) of ids.
 - `binstall` checks each shipped target's `[package.metadata.binstall]` `pkg-url` archive is in `dist/` and holds the binary at `bin-dir`, catching a packaging rename that would send `cargo binstall` to a 404. Targets default to the workflow's seven.
-- Desktop app packaging and smoke tests (Rune bundles, codesign, ready receipts) and the attestation stay in rust-build: they are app-specific, not release tooling. `notes` writes a release's notes: the changelog section for the version, the commits since the previous tag (`git describe` and `git log`), and the install text in `--install`, if given.
-- `init environments` creates (or completes) the `release` and `crates-io` environments with custom branch policies `branch main` and `tag v*`, keeping any reviewers and wait timer they have; it never replaces an environment that already has custom policies. `init first-publish` publishes the crates crates.io has never seen (a new version of one already there waits for the release; on a 429 it quotes when to run it again), then prints each crate's trusted-publisher page and the values to enter.
+- Desktop app packaging and smoke tests (Rune bundles, codesign, ready receipts) and the attestation stay in rust-build: they are app-specific, not release tooling. `notes` writes a release's notes: the changelog section for the version, the commits since the previous tag (`git describe` and `git log`), and the install text in `--install`, if given. `--tag` and the previous tag are in `--tag-format`; a tag `git describe` finds that names no version is passed over.
+- `init environments` creates (or completes) the `release` and `crates-io` environments with custom branch policies `branch main` and `tag v*` (with `--tag-format`, the format with `*` for the version), keeping any reviewers and wait timer they have; it never replaces an environment that already has custom policies. `init first-publish` publishes the crates crates.io has never seen (a new version of one already there waits for the release; on a 429 it quotes when to run it again), then prints each crate's trusted-publisher page and the values to enter.
 - `package` stages `<prefix>-<label>-<target>` (the executable and each `--file`, sorted by name so the archive's order is the same every machine) and makes the archive: `.tar.gz`, or `.zip` on a Windows target. It prints `archive=<path>`. `smoke` then checks that archive's SHA-256 against `--dist/SHA256SUMS`, unpacks it and runs its `--version`, which must print `<prefix> <version>`.
-- `release X.Y.Z [--date D] [--base main] [--package-manifest PATH]...` opens the release pull request: it refuses a dirty tree, an existing tag or branch, branches `release/vX.Y.Z` from the base, sets the version (`set-version`), refreshes the lockfiles (`cargo update --workspace --offline`), cuts the changelog (`changelog cut`, today UTC by default), commits `Release vX.Y.Z`, pushes, and opens the pull request whose body is that section. It prints `pr=<url>`.
+- `release X.Y.Z [--date D] [--base main] [--package-manifest PATH]...` opens the release pull request: it refuses a dirty tree, an existing tag or branch, branches `release/<tag>` (`release/vX.Y.Z` unless `--tag-format` says otherwise) from the base, sets the version (`set-version`), refreshes the lockfiles (`cargo update --workspace --offline`), cuts the changelog (`changelog cut`, today UTC by default), commits `Release <tag>`, pushes, and opens the pull request whose body is that section. It prints `pr=<url>`.
 
 ## Exit codes
 
@@ -398,7 +422,7 @@ release-plan smoke --label 0.4.0 --version 0.4.0 --target x86_64-unknown-linux-g
 | --- | --- |
 | 0 | Decided, or the versions agree; also `refuse`, `wait` and `only=false` |
 | 1 | `check`: the versions disagree; `changelog check` or `cut`: a fragment or the changelog is refused |
-| 2 | Can't decide: a tag that isn't the version, a version that went down, with `--untagged` one below a version that is out, an earlier `Cargo.toml` that can't be read (unless the version now is already tagged), no merge base for `pr`, a `--build-path` that matches nothing, a shallow clone, a `--changelog` with no entry for the version or that can't be read, a `check` with nothing to compare, a commit list or a fact for `lock` that is missing or isn't right, a version at C that can't be read, a `bump` that can't be written, a `--binary-json` copy that can't be read, no `CHANGELOG.md` for `changelog cut` or `section`, neither `changelog.d/` nor `CHANGELOG.md` for `changelog check`, a fact `gather` reads from the API that can't be read or isn't right, a bump pull request `bump --open-pr` can't commit or open, a crates.io index lookup or cargo command `publish` runs that fails, a checksum, archive or name that `brew` misses or refuses |
+| 2 | Can't decide: a tag that isn't the version, a version that went down, with `--untagged` one below a version that is out, an earlier `Cargo.toml` that can't be read (unless the version now is already tagged), no merge base for `pr`, a `--build-path` that matches nothing, a shallow clone, a `--changelog` with no entry for the version or that can't be read, a `check` with nothing to compare, a commit list or a fact for `lock` that is missing or isn't right, a version at C that can't be read, a `bump` that can't be written, a `--binary-json` copy that can't be read, no `CHANGELOG.md` for `changelog cut` or `section`, neither `changelog.d/` nor `CHANGELOG.md` for `changelog check`, a fact `gather` reads from the API that can't be read or isn't right, a bump pull request `bump --open-pr` can't commit or open, a crates.io index lookup or cargo command `publish` runs that fails, a checksum, archive or name that `brew` misses or refuses, a `--tag-format` that is refused, tags that are there with none in `--tag-format`, a version's tag that is missing while `X.Y.Z` or `vX.Y.Z` names the version |
 
 A push needs every tag, or a version that is already out would look new. `release-plan` refuses a shallow clone;
 in `actions/checkout`, set `fetch-depth: 0`. A pull request needs them only if its version differs from its merge

@@ -2,7 +2,7 @@
 
 use std::error::Error;
 
-use release_plan::{Changelog, Event, Mode, Policy, Version, decide, manifest};
+use release_plan::{Changelog, Event, Mode, Policy, TagFormat, Version, decide, decide_with, manifest};
 
 type Outcome = Result<(), Box<dyn Error + Send + Sync>>;
 
@@ -26,6 +26,21 @@ fn a_pull_request_is_decided_from_facts_alone() -> Outcome {
     assert_eq!(decide(&now, &pr(same, None, Policy::Raised)?, None)?.mode, Mode::Skip);
     let newest = Some(Version::new(0, 1, 0));
     assert_eq!(decide(&now, &pr(same, Some(false), Policy::Untagged { newest })?, None)?.mode, Mode::DryRun);
+    Ok(())
+}
+
+#[test]
+fn tags_are_named_in_the_tag_format() -> Outcome {
+    let nushell: TagFormat = "{version}".parse()?;
+    let tags = ["0.117.0", "0.118.0", "nightly"];
+    let version = Version::new(0, 118, 0);
+    assert!(nushell.tagged(&version, tags)?);
+    let push = Event::Push { before: Some(Version::new(0, 117, 0)), tagged: Some(true), policy: Policy::Raised };
+    let decision = decide_with(&version, &push, None, &nushell)?;
+    assert_eq!((decision.mode, decision.why.as_str(), decision.tag.as_str()), (Mode::Skip, "0.118.0 already exists", "0.118.0"));
+    // The default reads none of them, and says so rather than call 0.118.0 new.
+    assert!(TagFormat::default().tagged(&version, tags).is_err());
+    assert_eq!(decide(&version, &push, None)?.tag, "v0.118.0");
     Ok(())
 }
 
