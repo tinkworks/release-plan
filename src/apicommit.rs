@@ -315,7 +315,7 @@ mod tests {
         let default = TagFormat::default();
         assert_eq!(pr_title_with(&next, &released, &default).unwrap(), pr_title(&next, &released), "byte for byte");
         assert_eq!(pr_body_with(&next, &released, &files, &default).unwrap(), pr_body(&next, &released, &files), "byte for byte");
-        for (format, tag) in [("{version}", "0.4.0"), ("v/{version}", "v/0.4.0"), ("tool_v{version}-final", "tool_v0.4.0-final")] {
+        for (format, tag) in [("{version}", "0.4.0"), ("v/{version}", "v/0.4.0"), ("tool_v{version}+x", "tool_v0.4.0+x")] {
             let format = TagFormat::parse(format).unwrap();
             assert_eq!(pr_title_with(&next, &released, &format).unwrap(), format!("Bump to 0.4.1 after {tag}"));
             let body = pr_body_with(&next, &released, &files, &format).unwrap();

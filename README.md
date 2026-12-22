@@ -60,7 +60,8 @@ maintains an old version. Pass it only where:
 Release tags are `vX.Y.Z` unless `--tag-format` says otherwise: `{version}` once, where the version goes, as in
 `--tag-format '{version}'` for tags like `0.118.0` or `--tag-format 'v/{version}'` for `v/0.23.29`. Every command that
 reads or makes a tag takes it: `tag`, `push`, `pr`, `manual`, `pick`, `gather`, `release`, `notes`, `brew` and
-`init environments`, and `bump`, whose `--open-pr` names the released version's tag. A tag names a version only when
+`init environments`, and `bump`, whose `--open-pr` names the released version's tag
+without looking whether it exists. A tag names a version only when
 it is the format with a version in it, as semver writes it, prerelease and build metadata too (`1.2.0-rc.1`). Other
 tags, such as `nightly`, `v1.2`, or `1.2.0` under the default, are not read.
 

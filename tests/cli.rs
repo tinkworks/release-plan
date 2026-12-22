@@ -1475,6 +1475,12 @@ fn bump_open_pr_names_the_tag_in_the_tag_format() {
         assert!(calls.contains(&format!("Bump to 0.4.1 after {tag} --body {tag} is out.")), "{format}: {calls}");
         assert!(!calls.contains("v0.4.0"), "{format}: {calls}");
     }
+    // A pull request that is open already gets the same words.
+    std::fs::write(fx.join("prlist.json"), "[{\"number\":77}]\n").expect("write pr list");
+    let (code, _, err) = run(&["bump", "--released", "0.4.0", "--open-pr", "--tag-format", "{version}"]);
+    assert_eq!(code, Some(0), "{err}");
+    let edit = std::fs::read_to_string(fx.join("pr-edit.txt")).expect("read edit");
+    assert!(edit.contains("--title Bump to 0.4.1 after 0.4.0 --body 0.4.0 is out."), "{edit}");
 
     // A tag git takes but the title and body shouldn't carry: refused before anything is sent.
     std::fs::write(fx.join("calls.log"), "").expect("clear calls");
