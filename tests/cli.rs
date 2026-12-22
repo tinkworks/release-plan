@@ -1643,6 +1643,28 @@ fn the_release_helpers_answer_from_the_tree() {
     assert!(out.contains("- Add a thing (") && out.ends_with("## Install\n\nrun it\n"), "{out}");
 }
 
+/// `notes` gives a version's section whole: a fence, a comment and a heading that names no release are body, and
+/// whatever they hold, headings too, is not read as the section's end.
+#[cfg(unix)]
+#[test]
+fn notes_keeps_fences_comments_and_other_headings_in_the_section() {
+    let root = tool("notes-body", "0.1.0", "0.0.1");
+    git(&root, &["tag", "v0.1.0"]);
+    let changelog = "# Changelog\n\n## [Unreleased]\n\n- soon\n\n## [0.2.0] - 2026-12-17\n\n### Added\n\n- a thing\n\n\
+                     ```sh\n# 1.1\n## [0.0.1]\n```\n\n   ~~~\n## [0.0.2]\n   ~~~\n\n<!--\n## [0.0.3]\n-->\n\n\
+                     ## Notes\n\nsee below\n\n## [0.1.0] - 2026-01-01\n\n- first\n";
+    std::fs::write(root.join("CHANGELOG.md"), changelog).expect("write");
+    std::fs::write(root.join("src/main.rs"), "fn main() { println!(); }\n").expect("write");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "Add a thing"]);
+    let (code, out) = release_plan(&root, &["notes", "--tag", "v0.2.0", "--rev", "HEAD"]);
+    assert_eq!(code, Some(0));
+    let section = "### Added\n\n- a thing\n\n```sh\n# 1.1\n## [0.0.1]\n```\n\n   ~~~\n## [0.0.2]\n   ~~~\n\n<!--\n## [0.0.3]\n-->\n\n\
+                   ## Notes\n\nsee below\n";
+    assert!(out.starts_with(&format!("{section}\n## Changes since v0.1.0\n\n")), "{out}");
+    assert!(!out.contains("- first") && !out.contains("- soon"), "{out}");
+}
+
 /// `init environments` keeps an environment's rules, turns on custom branch policies, and adds only the missing
 /// ones; `init first-publish` publishes only never-published crates and prints the trusted-publisher steps.
 #[cfg(unix)]

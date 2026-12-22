@@ -151,10 +151,11 @@ pub(crate) fn entries<'a>(text: &'a str, target: Target<'_>, name: Option<&str>)
 }
 
 /// Whether a line hidden in a comment or code block would, outside it, end an entry whose heading has `level` `#`s:
-/// a heading for a version, or one as deep that could be another release's. Such a block may have opened in one
-/// entry and closed in the next, so where the first ends can't be told.
+/// a heading for a version, or one as deep or shallower that could be another release's (a shallower one with any
+/// other title is often a shell comment). Such a block may have opened in one entry and closed in the next, so where
+/// the first ends can't be told.
 pub(crate) fn would_end_an_entry(line: &str, level: usize) -> bool {
-    heading(line).is_some_and(|(l, title)| heading_version(title, None).is_some() || (l == level && names_a_release(title)))
+    heading(line).is_some_and(|(l, title)| heading_version(title, None).is_some() || (l <= level && names_a_release(title)))
 }
 
 /// `Unreleased` or `[Unreleased]`, in any case, maybe followed by more.
@@ -169,9 +170,20 @@ pub(crate) fn names_version(title: &str, version: &Version, name: Option<&str>) 
     heading_version(title, name).as_ref() == Some(version)
 }
 
-/// The marker that opens a code block here. Only at the start of the line: indented code, as in a
-/// list, can't hold a heading that starts our entry. Backticks later in the line make it inline code.
+/// The marker that opens a code block here: after at most three spaces and maybe a list item's marker (`- `, `1. `),
+/// so that an item's fence and its indented closing line pair. More spaces make indented code, which can't hold a
+/// heading that starts our entry. Backticks later in the line make it inline code.
 fn opening_fence(line: &str) -> Option<&str> {
+    let flush = line.trim_start_matches(' ');
+    if line.len() - flush.len() > 3 {
+        return None;
+    }
+    let digits = flush.trim_start_matches(|c: char| c.is_ascii_digit());
+    let item = match digits.strip_prefix(['.', ')']).filter(|_| (1..=9).contains(&(flush.len() - digits.len()))) {
+        Some(rest) => Some(rest),
+        None => flush.strip_prefix(['-', '+', '*']),
+    };
+    let line = item.and_then(|rest| rest.strip_prefix(' ')).map_or(flush, str::trim_start);
     let mark = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
     let info = line.trim_start_matches(mark);
     let marker = &line[..line.len() - info.len()];
@@ -386,6 +398,17 @@ mod tests {
             assert!(!has(&format!("{open}{entry}"), "1.2.0"), "{open:?} is still open");
         }
         assert!(has(&format!("```\nx\n`````\n{entry}"), "1.2.0"), "a longer marker closes");
+    }
+
+    /// A fence may be indented up to three spaces; four make indented code, which is no fence.
+    #[test]
+    fn a_fence_indented_up_to_three_spaces_is_a_fence() {
+        for fence in ["```", " ```", "  ~~~", "   ```sh"] {
+            let close = fence.trim_start().trim_end_matches(|c: char| c.is_alphabetic());
+            assert!(!has(&format!("{fence}\n## 1.2.0\n- Fixed it.\n{close}\n"), "1.2.0"), "{fence:?} hides a heading");
+            assert!(has(&format!("{fence}\ncode\n{close}\n## 1.2.0\n- Fixed it.\n"), "1.2.0"), "{fence:?} closes");
+        }
+        assert!(has("    ```\n## 1.2.0\n- Fixed it.\n", "1.2.0"), "four spaces make code, not a fence");
     }
 
     #[test]

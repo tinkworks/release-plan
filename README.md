@@ -97,8 +97,8 @@ are, blank lines and code blocks too; only the kind headings are written again. 
 or after its last entry changes: Unreleased ends at the next release's heading in any form `--changelog` reads, the
 link definitions at the end of the file stay there, a byte order mark stays, and so do `\r\n` line ends. It refuses, and
 changes nothing, when a fragment is malformed, something else is in `changelog.d/`, an Unreleased entry isn't under a
-`### Added`-style heading for a kind (trailing spaces aside), a comment or code block there is never closed or hides a release's heading, the version
-already has a section, or there is nothing to release.
+`### Added`-style heading for a kind (trailing spaces aside), a comment or code block there is never closed or hides a
+release's heading, the version already has a section, or there is nothing to release.
 
 `changelog check` covers Unreleased too: when there is a `CHANGELOG.md`, it refuses what `cut` would refuse in it, with
 the same words, with or without a `changelog.d/` (with neither it exits 2). A repository's CI has to run it on every
