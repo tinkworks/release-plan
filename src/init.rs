@@ -8,8 +8,8 @@
 
 use serde_json::{Value, json};
 
-use crate::Error;
 use crate::gather::one;
+use crate::{Error, TagFormat};
 
 /// The deployment branch policies every release environment has.
 pub const POLICIES: [(&str, &str); 2] = [("branch", "main"), ("tag", "v*")];
@@ -60,7 +60,17 @@ pub fn environment_body(current: Option<&str>) -> Result<Option<String>, Error> 
 
 /// The policies in [`POLICIES`] that `have` (as `type name`) lacks.
 pub fn missing_policies(have: &[String]) -> Vec<String> {
-    POLICIES.iter().map(|(kind, name)| format!("{kind} {name}")).filter(|want| !have.contains(want)).collect()
+    missing_policies_with(have, &TagFormat::default())
+}
+
+/// The deployment policies for tags named as `format` says: `branch main`, and `tag` with its [`TagFormat::glob`].
+pub fn policies(format: &TagFormat) -> [String; 2] {
+    ["branch main".into(), format!("tag {}", format.glob())]
+}
+
+/// The [`policies`] for `format` that `have` (as `type name`) lacks.
+pub fn missing_policies_with(have: &[String], format: &TagFormat) -> Vec<String> {
+    policies(format).into_iter().filter(|want| !have.contains(want)).collect()
 }
 
 /// The crates.io rate limit a failed publish named, as it said it (`try again after … GMT`).
@@ -115,6 +125,10 @@ mod tests {
         assert_eq!(missing_policies(&have(&["branch main"])), ["tag v*"]);
         assert_eq!(missing_policies(&have(&["tag v*", "branch main"])), Vec::<String>::new());
         assert_eq!(missing_policies(&have(&["branch dev"])), ["branch main", "tag v*"]);
+        let format = |f: &str| TagFormat::parse(f).unwrap();
+        assert_eq!(missing_policies_with(&have(&["branch main", "tag v*"]), &format("{version}")), ["tag *"]);
+        assert_eq!(missing_policies_with(&have(&[]), &format("v/{version}")), ["branch main", "tag v/*"]);
+        assert_eq!(policies(&TagFormat::default()), POLICIES.map(|(kind, name)| format!("{kind} {name}")));
     }
 
     #[test]

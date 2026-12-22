@@ -22,9 +22,9 @@
 use semver::Version;
 use serde_json::Value;
 
-use crate::Error;
 use crate::lock::{Owner, Tag};
 use crate::pick::Status;
+use crate::{Error, TagFormat};
 
 /// Far above a real answer: the paginated tag list of a repository with thousands of tags. Past it, the fact isn't
 /// read, so the caller can say so instead of spending the memory.
@@ -164,22 +164,48 @@ pub fn verdict(text: &str) -> Result<Status, Error> {
 ///
 /// When the text isn't a list of refs of that shape, or such a tag isn't a version.
 pub fn highest(text: &str) -> Result<Option<Version>, Error> {
+    highest_in(text, &TagFormat::default())
+}
+
+/// [`highest`], for tags named as `format` says, from a paginated `matching-refs/tags/<its prefix>` answer. Tags in
+/// another format are passed over: `None` can mean that every tag is, which [`TagFormat::newest`] on [`tag_names`]
+/// of every tag tells apart from there being none.
+///
+/// # Errors
+///
+/// As [`highest`].
+pub fn highest_in(text: &str, format: &TagFormat) -> Result<Option<Version>, Error> {
     let mut best: Option<Version> = None;
-    for page in many(text, "the list of tags")? {
-        for entry in array(&page, "the list of tags")? {
-            let reference = req_str(entry, "ref", "a listed tag")?;
-            let Some(name) = reference.strip_prefix("refs/tags/v") else { continue };
-            let fields: Vec<&str> = name.split('.').collect();
-            if fields.len() != 3 || fields.iter().any(|f| f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit())) {
-                continue;
-            }
-            let version = Version::parse(name).map_err(|_| Error(format!("the tag `v{name}` looks like a version and isn't one")))?;
-            if best.as_ref().is_none_or(|b| version > *b) {
-                best = Some(version);
-            }
+    for name in tag_names(text)? {
+        let Some(inner) = format.inner(&name) else { continue };
+        let fields: Vec<&str> = inner.split('.').collect();
+        if fields.len() != 3 || fields.iter().any(|f| f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit())) {
+            continue;
+        }
+        let version = format.version(&name).ok_or_else(|| Error(format!("the tag `{name}` looks like a version and isn't one")))?;
+        if best.as_ref().is_none_or(|b| version > *b) {
+            best = Some(version);
         }
     }
     Ok(best)
+}
+
+/// The names of the tags in a paginated `matching-refs/tags/...` answer, without `refs/tags/`.
+///
+/// # Errors
+///
+/// When the text isn't a list of refs of that shape.
+pub fn tag_names(text: &str) -> Result<Vec<String>, Error> {
+    let mut names = Vec::new();
+    for page in many(text, "the list of tags")? {
+        for entry in array(&page, "the list of tags")? {
+            let reference = req_str(entry, "ref", "a listed tag")?;
+            if let Some(name) = reference.strip_prefix("refs/tags/") {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    Ok(names)
 }
 
 /// Main's first-parent history from `git log --first-parent --format='%H %ct'`: each commit's SHA and commit time,
@@ -418,6 +444,16 @@ mod tests {
         assert_eq!(highest("[]").unwrap(), None);
         assert_eq!(highest("").unwrap_err().to_string(), "the list of tags: no JSON in it");
         assert!(highest(r#"[{"ref":"refs/tags/v01.2.3"}]"#).is_err(), "looks like a version and isn't one");
+        let nushell = TagFormat::parse("{version}").unwrap();
+        let tags = r#"[{"ref":"refs/tags/0.117.0"},{"ref":"refs/tags/0.118.0"},{"ref":"refs/tags/v9.0.0"},{"ref":"refs/tags/latest"}]"#;
+        assert_eq!(highest_in(tags, &nushell).unwrap().unwrap().to_string(), "0.118.0", "v9.0.0 is another format");
+        assert_eq!(highest(tags).unwrap().unwrap().to_string(), "9.0.0");
+        assert!(highest_in(r#"[{"ref":"refs/tags/01.2.3"}]"#, &nushell).is_err(), "looks like a version and isn't one");
+        let rustls = TagFormat::parse("v/{version}").unwrap();
+        assert_eq!(highest_in(r#"[{"ref":"refs/tags/v/0.23.29"}]"#, &rustls).unwrap().unwrap().to_string(), "0.23.29");
+        assert_eq!(tag_names(tags).unwrap(), ["0.117.0", "0.118.0", "v9.0.0", "latest"]);
+        assert_eq!(tag_names("[]").unwrap(), Vec::<String>::new());
+        assert!(tag_names("{}").is_err(), "not a list");
         assert!(highest(r#"[{"ref":3}]"#).is_err());
     }
 

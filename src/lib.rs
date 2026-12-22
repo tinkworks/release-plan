@@ -17,6 +17,8 @@
 //! `apicommit` builds the commit and pull request `bump --open-pr` makes through that API, and `publish` decides
 //! which workspace crates are pending on crates.io.
 //!
+//! [`TagFormat`] says how release tags are named, `v{version}` unless told otherwise; [`decide_with`] decides with one.
+//!
 //! Manifests, changelogs and tags can come from strangers. The work grows in proportion to their length, so limit that for
 //! a changelog; [`manifest`] has limits of its own. A reason or an error can repeat a tag or a path from the event.
 //!
@@ -73,9 +75,11 @@ pub mod publish;
 #[cfg(feature = "cli")]
 pub mod release;
 pub mod scope;
+pub mod tag;
 
-pub use decide::{Changelog, Decision, Event, Mode, Policy, decide};
+pub use decide::{Changelog, Decision, Event, Mode, Policy, decide, decide_with};
 pub use semver::Version;
+pub use tag::TagFormat;
 
 /// Why nothing can be decided, or a manifest can't be read.
 ///

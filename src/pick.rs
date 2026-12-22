@@ -5,8 +5,8 @@ use std::fmt;
 
 use semver::Version;
 
-use crate::Error;
 use crate::lock::{FAILED, RUNNING};
+use crate::{Error, TagFormat};
 
 /// The verdict of a commit's own CI push run, its latest attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,11 +148,13 @@ pub struct Pick {
     pub hours: Option<u64>,
     /// The commits newer than C, which this release leaves out, the tip first.
     pub left_out: Vec<String>,
+    /// C's version's tag, in the tag format picked with, once its version is read.
+    pub tag: Option<String>,
 }
 
 impl Pick {
     fn new(mode: Mode, why: String) -> Pick {
-        Pick { mode, why, c: None, version: None, behind: None, hours: None, left_out: Vec::new() }
+        Pick { mode, why, c: None, version: None, behind: None, hours: None, left_out: Vec::new(), tag: None }
     }
 }
 
@@ -163,7 +165,7 @@ impl fmt::Display for Pick {
         writeln!(f, "why={}", self.why.replace(['\r', '\n'], " "))?;
         writeln!(f, "c={}", show(self.c.clone()))?;
         writeln!(f, "version={}", show(self.version.as_ref().map(Version::to_string)))?;
-        writeln!(f, "tag={}", show(self.version.as_ref().map(|v| format!("v{v}"))))?;
+        writeln!(f, "tag={}", show(self.tag.clone()))?;
         writeln!(f, "behind={}", show(self.behind.map(|n| n.to_string())))?;
         writeln!(f, "hours={}", show(self.hours.map(|n| n.to_string())))?;
         writeln!(f, "left-out={}", self.left_out.join(" "))
@@ -185,6 +187,19 @@ fn short(sha: &str) -> &str {
 /// When the facts can't be right: no commits, one listed twice, a `require` that isn't a full SHA. And whatever
 /// `version_at` returns.
 pub fn decide<E: From<Error>>(facts: &Facts<'_>, version_at: impl FnOnce(&str) -> Result<Version, E>) -> Result<Pick, E> {
+    decide_with(facts, &TagFormat::default(), version_at)
+}
+
+/// [`decide`], with tags named as `format` says: [`Pick::tag`] and the reasons name tags in it.
+///
+/// # Errors
+///
+/// As [`decide`].
+pub fn decide_with<E: From<Error>>(
+    facts: &Facts<'_>,
+    format: &TagFormat,
+    version_at: impl FnOnce(&str) -> Result<Version, E>,
+) -> Result<Pick, E> {
     let commits = facts.commits;
     let tip = commits.first().ok_or_else(|| Error("no commits: the list is empty".into()))?;
     for (n, c) in commits.iter().enumerate() {
@@ -242,11 +257,12 @@ pub fn decide<E: From<Error>>(facts: &Facts<'_>, version_at: impl FnOnce(&str) -
         why.push_str(&format!(", and contains {}", short(require)));
     }
     let version = version_at(&c.sha)?;
+    pick.tag = Some(format.name(&version));
     pick.version = Some(version.clone());
     if let Some(highest) = facts.highest
         && version <= *highest
     {
-        let why = format!("{version} isn't above the highest tag, v{highest}: main must carry the next version");
+        let why = format!("{version} isn't above the highest tag, {}: main must carry the next version", format.name(highest));
         return Ok(Pick { mode: Mode::Refuse, why, ..pick });
     }
     Ok(Pick { why, ..pick })
@@ -381,6 +397,21 @@ mod tests {
         let pick = decide(&facts(&commits(&[Pending])), |_| -> Result<Version, Error> { unreachable!("no C") }).unwrap();
         assert_eq!(pick.mode, Mode::Wait);
         assert!(decide(&facts(&list), |_| Err(Error("unreadable".into()))).is_err());
+    }
+
+    #[test]
+    fn the_tag_is_named_in_the_tag_format() {
+        let list = commits(&[Success]);
+        let line = |pick: &Pick| pick.to_string().lines().find(|l| l.starts_with("tag=")).map(str::to_owned);
+        assert_eq!(line(&decide(&facts(&list), version).unwrap()).as_deref(), Some("tag=v1.0.0"));
+        let nushell = TagFormat::parse("{version}").unwrap();
+        let pick = decide_with(&facts(&list), &nushell, version).unwrap();
+        assert_eq!((pick.tag.as_deref(), line(&pick).as_deref()), (Some("1.0.0"), Some("tag=1.0.0")));
+        let highest = Version::new(1, 0, 0);
+        let refused = decide_with(&Facts { highest: Some(&highest), ..facts(&list) }, &nushell, version).unwrap();
+        assert_eq!(refused.why, "1.0.0 isn't above the highest tag, 1.0.0: main must carry the next version");
+        let waiting = decide_with(&facts(&commits(&[Pending])), &nushell, version).unwrap();
+        assert_eq!(line(&waiting).as_deref(), Some("tag="), "no C, no tag");
     }
 
     #[test]
