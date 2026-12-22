@@ -81,11 +81,11 @@ jobs:
     timeout-minutes: 10
     steps:
       # The code, the pinned toolchain and the dependency cache, at the same time. The last steps save what it missed.
-      - uses: tinkworks/ci-setup@915153a088556f9209486c2d9009c9781b9e349c # v0.3.9
+      - uses: tinkworks/ci-setup@2a6b7100e5c26a17d59651057971e8134a2df5d0 # v0.3.11
         id: setup
         with:
           sha: ${{ inputs.ref }}
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-nextest@0.9.152
       - if: ${{ !inputs.test }}
@@ -139,7 +139,7 @@ jobs:
           fi
           echo "baseline=$latest" >>"$GITHUB_OUTPUT"
       - if: steps.api.outputs.baseline
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-semver-checks@0.51.0
       - if: steps.api.outputs.baseline
@@ -170,7 +170,7 @@ jobs:
       RUSTUP_TOOLCHAIN: stable # the runner's own: cargo only reads metadata here, so don't download the pinned one
     steps:
       # The code, and the sibling tools on PATH, each checked against the SHA-256 this release pins. No Rust here.
-      - uses: tinkworks/ci-setup@915153a088556f9209486c2d9009c9781b9e349c # v0.3.9
+      - uses: tinkworks/ci-setup@2a6b7100e5c26a17d59651057971e8134a2df5d0 # v0.3.11
         with:
           sha: ${{ inputs.ref }}
           fetch-depth: 2 # a pull request's merge commit and the main it was merged into
@@ -180,9 +180,9 @@ jobs:
             repo-rules
       # The tool's own check that the required check always reports: merge_group, an unfiltered pull_request, and
       # every job it needs.
-      - uses: tinkworks/ci-verdict@e20a6ec89a4b4340ef1ef989ac85fca707cb6fb8
+      - uses: tinkworks/ci-verdict@350bc8ee8fc92c4d187c9d7112d7ee128df7b704
       - run: ci-verdict workflows
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-deny@0.22.2,cargo-shear@1.14.1,shellcheck@0.11.0,typos@1.53.0,zizmor@1.33.1
       - run: pip install --user --no-deps actionlint-py==1.7.12.25
@@ -209,7 +209,7 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: tinkworks/ci-verdict@e20a6ec89a4b4340ef1ef989ac85fca707cb6fb8
+      - uses: tinkworks/ci-verdict@350bc8ee8fc92c4d187c9d7112d7ee128df7b704
       - run: ci-verdict gate
         env:
           NEEDS: ${{ toJSON(needs) }}
@@ -221,4 +221,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
       # Adds the commands that find the merge to blame. ci-verdict is only downloaded then.
       - if: failure() && github.workflow == 'CI' && github.event_name == 'push'
-        uses: tinkworks/ci-verdict/red-main@e20a6ec89a4b4340ef1ef989ac85fca707cb6fb8
+        uses: tinkworks/ci-verdict/red-main@350bc8ee8fc92c4d187c9d7112d7ee128df7b704
