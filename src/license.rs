@@ -23,8 +23,26 @@ pub fn spdx(text: &str) -> Result<String, Error> {
 }
 
 /// The Homebrew formula's license line: `license "MIT"`, or `license any_of: ["MIT", "Apache-2.0"]` for a choice.
+///
+/// Whatever the text, it stays inside Ruby strings.
 pub fn brew_line(spdx: &str) -> String {
-    if spdx.contains(" OR ") { format!("license any_of: [\"{}\"]", spdx.replace(" OR ", "\", \"")) } else { format!("license \"{spdx}\"") }
+    let ids: Vec<String> = spdx.split(" OR ").map(ruby_string).collect();
+    if ids.len() > 1 { format!("license any_of: [{}]", ids.join(", ")) } else { format!("license {}", ruby_string(spdx)) }
+}
+
+/// `text` as a double-quoted Ruby string: no quote ends it early and nothing in it is interpolated (`#{`, `#$`, `#@`).
+/// A lone `#` stays as it is, since `brew style` refuses an escape that isn't needed.
+pub(crate) fn ruby_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if matches!(c, '"' | '\\') || (c == '#' && matches!(chars.peek(), Some('{' | '$' | '@'))) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
 }
 
 #[cfg(test)]
@@ -47,5 +65,19 @@ mod tests {
         assert_eq!(brew_line("FSL-1.1-ALv2"), "license \"FSL-1.1-ALv2\"");
         assert_eq!(brew_line("MIT OR Apache-2.0"), "license any_of: [\"MIT\", \"Apache-2.0\"]");
         assert_eq!(brew_line("MIT OR Apache-2.0 OR BSD-3-Clause"), "license any_of: [\"MIT\", \"Apache-2.0\", \"BSD-3-Clause\"]");
+    }
+    #[test]
+    fn no_text_leaves_its_ruby_string() {
+        for (text, want) in [
+            ("plain # 'text'", r#""plain # 'text'""#),
+            (r#"a"; system("id"); ""#, r#""a\"; system(\"id\"); \"""#),
+            ("#{x} #$x #@x ##{x}", r#""\#{x} \#$x \#@x #\#{x}""#),
+            (r"end\", r#""end\\""#),
+            (r"\#{x}", r#""\\\#{x}""#),
+        ] {
+            assert_eq!(ruby_string(text), want, "{text}");
+        }
+        assert_eq!(brew_line("MIT\" if x #"), "license \"MIT\\\" if x #\"");
+        assert_eq!(brew_line("MIT OR #{x}"), "license any_of: [\"MIT\", \"\\#{x}\"]");
     }
 }

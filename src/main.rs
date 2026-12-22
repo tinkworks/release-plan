@@ -28,6 +28,46 @@ struct Cli {
     command: Cmd,
 }
 
+/// `brew`'s flags.
+#[derive(clap::Args)]
+struct BrewArgs {
+    /// The release tag, `v1.2.3`; its version and URLs come from it.
+    #[arg(long)]
+    tag: String,
+    /// The repository, `owner/name`.
+    #[arg(long)]
+    repo: String,
+    /// Where the archives' checksums are: a SHA256SUMS file, an `<archive>.sha256`, or the directory with the
+    /// release's files, whose SHA256SUMS and `*.sha256` are all read. In a directory, the archives that are there too
+    /// are checked against their checksums, and for the files the formula installs. Repeatable; all must agree.
+    #[arg(long, value_name = "PATH", required = true)]
+    sums: Vec<PathBuf>,
+    /// One line about the tool, for `desc`: what the tap's README says.
+    #[arg(long)]
+    desc: String,
+    /// The formula's homepage; the repository's when unset.
+    #[arg(long)]
+    homepage: Option<String>,
+    /// The binary the formula installs; the archives' names start with it.
+    #[arg(long)]
+    binary: String,
+    /// The Ruby class; made from the repository name when unset.
+    #[arg(long)]
+    class: Option<String>,
+    /// The archive label when it differs from the version (a dev build).
+    #[arg(long)]
+    label: Option<String>,
+    /// The release has no archive for Intel Macs: a formula for Apple silicon and Linux.
+    #[arg(long)]
+    no_intel_mac: bool,
+    /// The archives have no README.md to install.
+    #[arg(long)]
+    no_readme: bool,
+    /// Write the formula here instead of stdout.
+    #[arg(long, value_name = "PATH")]
+    out: Option<PathBuf>,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// A tag was pushed: release it if it matches the version.
@@ -211,36 +251,9 @@ enum Cmd {
         #[arg(long = "package-manifest", value_name = "PATH")]
         package_manifests: Vec<PathBuf>,
     },
-    /// Render the Homebrew formula from a release's SHA256SUMS.
-    Brew {
-        /// The release tag, `v1.2.3`; its version and URLs come from it.
-        #[arg(long)]
-        tag: String,
-        /// The repository, `owner/name`.
-        #[arg(long)]
-        repo: String,
-        /// The SHA256SUMS file to read the archives' checksums from.
-        #[arg(long, value_name = "PATH")]
-        sums: PathBuf,
-        /// One line about the tool, for `desc`.
-        #[arg(long)]
-        desc: String,
-        /// The formula's homepage; the repository's when unset.
-        #[arg(long)]
-        homepage: Option<String>,
-        /// The binary the formula installs.
-        #[arg(long)]
-        binary: String,
-        /// The Ruby class; made from the repository name when unset.
-        #[arg(long)]
-        class: Option<String>,
-        /// The archive label when it differs from the version (a dev build).
-        #[arg(long)]
-        label: Option<String>,
-        /// Write the formula here instead of stdout.
-        #[arg(long, value_name = "PATH")]
-        out: Option<PathBuf>,
-    },
+    /// Render the Homebrew formula from a release's checksums. It writes the formula and nothing else: no network, no
+    /// token, no push.
+    Brew(BrewArgs),
     /// Open the release pull request: branch `release/vX.Y.Z` from `--base`, set the version, refresh the lockfile,
     /// cut the changelog, commit, push and open the pull request whose body is that changelog section.
     Release {
@@ -566,9 +579,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::PublishCrate { name, version, api, token_url } => publish_crate(root, &name, &version, &api, token_url.as_deref()),
         Cmd::License { brew } => show_license(root, brew),
         Cmd::SetVersion { version, package_manifests } => set_version(root, &version, &package_manifests),
-        Cmd::Brew { tag, repo, sums, desc, homepage, binary, class, label, out } => {
-            render_brew(root, &tag, &repo, &sums, &desc, homepage.as_deref(), &binary, class.as_deref(), label.as_deref(), out.as_deref())
-        }
+        Cmd::Brew(args) => render_brew(root, &args),
         Cmd::Release { version, date, base, package_manifests } => release_pr(root, &version, date.as_deref(), &base, &package_manifests),
         Cmd::Init { action } => run_init(root, action),
         Cmd::Preflight { level, index } => run_preflight(root, &level, &index),
@@ -628,7 +639,7 @@ fn release_event(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
         | Cmd::PublishCrate { .. }
         | Cmd::License { .. }
         | Cmd::SetVersion { .. }
-        | Cmd::Brew { .. }
+        | Cmd::Brew(_)
         | Cmd::Preflight { .. }
         | Cmd::Binstall { .. }
         | Cmd::Notes { .. }
@@ -1901,34 +1912,75 @@ fn cut_changelog(root: &Path, version: &Version, date: &str) -> anyhow::Result<(
 }
 
 /// `brew`: render the formula from a release's checksums, and the manifest's license.
-#[expect(clippy::too_many_arguments, reason = "each is a flag the formula needs")]
-fn render_brew(
-    root: &Path,
-    tag: &str,
-    repo: &str,
-    sums: &Path,
-    desc: &str,
-    homepage: Option<&str>,
-    binary: &str,
-    class: Option<&str>,
-    label: Option<&str>,
-    out: Option<&Path>,
-) -> anyhow::Result<ExitCode> {
-    let version = tag.strip_prefix('v').context("--tag is vX.Y.Z")?;
-    let sums = read(&root.join(sums))?;
+fn render_brew(root: &Path, args: &BrewArgs) -> anyhow::Result<ExitCode> {
+    let version = args.tag.strip_prefix('v').context("--tag is vX.Y.Z")?;
     let spdx = license::spdx(&read(&root.join("Cargo.toml"))?).context("Cargo.toml")?;
     let license_line = license::brew_line(&spdx);
-    let class = class.map_or_else(|| brew::class_name(repo), str::to_owned);
-    let homepage = homepage.map_or_else(|| format!("https://github.com/{repo}"), str::to_owned);
-    let formula = brew::formula(
-        &brew::Formula { version, label, repo, desc, homepage: &homepage, class: &class, binary, license: &license_line },
-        &sums,
-    )?;
-    match out {
-        Some(path) => std::fs::write(root.join(path), formula).with_context(|| format!("write {}", path.display()))?,
-        None => print!("{formula}"),
+    let class = args.class.clone().unwrap_or_else(|| brew::class_name(&args.repo));
+    let homepage = args.homepage.clone().unwrap_or_else(|| format!("https://github.com/{}", args.repo));
+    let formula = brew::Formula {
+        version,
+        label: args.label.as_deref(),
+        repo: &args.repo,
+        desc: &args.desc,
+        homepage: &homepage,
+        class: &class,
+        binary: &args.binary,
+        license: &license_line,
+    };
+    let mut sums = brew::Sums::default();
+    let mut dirs = Vec::new();
+    for path in args.sums.iter().map(|path| root.join(path)) {
+        if path.is_dir() {
+            let files = add_sums_in(&path, &mut sums)?;
+            dirs.push((path, files));
+        } else {
+            sums.add(&path.display().to_string(), &read(&path)?)?;
+        }
+    }
+    let archives = brew::Archives::find(&formula, &sums, !args.no_intel_mac)?;
+    for (dir, files) in &dirs {
+        if let Some(file) = files.iter().find(|file| brew::Archives::is_candidate(&formula, file) && sums.get(file).is_none()) {
+            bail!("{} has {file}, but no checksum for it", dir.display());
+        }
+        for (file, want) in archives.files().filter(|(file, _)| files.iter().any(|f| f == file)) {
+            let got = sha256_of(&dir.join(file))?;
+            ensure!(got == want, "{file}: SHA-256 {got}, its checksum says {want}");
+            let entries = archive_entries(&dir.join(file))?;
+            ensure!(brew::holds(&entries, &args.binary), "{file} doesn't hold {}", args.binary);
+            ensure!(args.no_readme || brew::holds(&entries, "README.md"), "{file} doesn't hold README.md: pass --no-readme if none does");
+        }
+    }
+    let text = brew::render(&formula, &archives, !args.no_readme)?;
+    match &args.out {
+        Some(path) => std::fs::write(root.join(path), text).with_context(|| format!("write {}", path.display()))?,
+        None => print!("{text}"),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Adds `dir`'s SHA256SUMS and every `<file>.sha256`, which may name only that file, and gives the names of all its files.
+fn add_sums_in(dir: &Path, sums: &mut brew::Sums) -> anyhow::Result<Vec<String>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        files.push(entry.with_context(|| format!("read {}", dir.display()))?.file_name().to_string_lossy().into_owned());
+    }
+    files.sort();
+    let mut found = false;
+    for file in &files {
+        let path = dir.join(file);
+        let source = path.display().to_string();
+        if let Some(archive) = file.strip_suffix(".sha256") {
+            sums.add_one(&source, archive, &read(&path)?)?;
+        } else if file == "SHA256SUMS" {
+            sums.add(&source, &read(&path)?)?;
+        } else {
+            continue;
+        }
+        found = true;
+    }
+    ensure!(found, "{} has no SHA256SUMS and no *.sha256", dir.display());
+    Ok(files)
 }
 
 /// `preflight`: the setup a release needs, from crates.io and GitHub.

@@ -1614,7 +1614,7 @@ fn the_release_helpers_answer_from_the_tree() {
     std::fs::write(root.join("SHA256SUMS"), format!("{sums}\n")).expect("write");
     let (code, out) = release_plan(
         &root,
-        &["brew", "--tag", "v0.4.0", "--repo", "example/my-tool", "--sums", "SHA256SUMS", "--desc", "A tool", "--binary", "my-tool"],
+        &["brew", "--tag", "v0.4.0", "--repo", "example/my-tool", "--sums", "SHA256SUMS", "--desc", "Do things", "--binary", "my-tool"],
     );
     assert_eq!(code, Some(0));
     assert!(
@@ -1641,6 +1641,79 @@ fn the_release_helpers_answer_from_the_tree() {
     assert_eq!(code, Some(0));
     assert!(out.starts_with("### Added\n\n- a thing\n\n## Changes since v0.1.0\n\n"), "{out}");
     assert!(out.contains("- Add a thing (") && out.ends_with("## Install\n\nrun it\n"), "{out}");
+}
+
+/// `brew --sums <dir>`: every checksum file in it is read, and the archives that are there are checked too.
+#[cfg(unix)]
+#[test]
+fn brew_reads_a_release_directory_and_refuses_one_that_disagrees() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("brew-dir");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("dist")).expect("mkdir");
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"my-tool\"\nversion = \"0.4.0\"\nlicense = \"MIT\"\n").expect("write");
+    std::fs::write(root.join("my-tool"), "binary").expect("write");
+    let archive = |target: &str| format!("my-tool-{target}-v0.4.0.tar.gz");
+    let mac = archive("aarch64-apple-darwin");
+    let tar = Command::new("tar").arg("-czf").arg(root.join("dist").join(&mac)).arg("-C").arg(&root).arg("my-tool").status();
+    assert!(tar.expect("run tar").success());
+    let sha = |file: &str| {
+        let path = root.join("dist").join(file);
+        let out = Command::new("sha256sum").arg(&path).output().or_else(|_| Command::new("shasum").args(["-a", "256"]).arg(&path).output());
+        String::from_utf8(out.expect("hash").stdout).expect("utf-8").split_whitespace().next().expect("a hash").to_owned()
+    };
+    let write = |file: &str, text: &str| std::fs::write(root.join("dist").join(file), text).expect("write");
+    let run = |more: &[&str]| {
+        let args = ["brew", "--tag", "v0.4.0", "--repo", "example/my-tool", "--sums", "dist", "--desc", "Do things", "--binary", "my-tool"];
+        release_plan_err(&root, &[&args[..], more].concat())
+    };
+    let refused = |more: &[&str], why: &str| {
+        let (code, out, err) = run(more);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+        assert!(err.contains(why), "no {why:?} in: {err}");
+    };
+    let flags = ["--no-intel-mac", "--no-readme"];
+
+    refused(&flags, "no SHA256SUMS and no *.sha256");
+    let mac_sum = format!("{}  {mac}\n", sha(&mac));
+    write(&format!("{mac}.sha256"), &mac_sum);
+    refused(&flags, "no checksum for");
+    for (digit, target) in [("2", "aarch64-unknown-linux-musl"), ("3", "x86_64-unknown-linux-musl")] {
+        write(&format!("{}.sha256", archive(target)), &format!("{}  {}\n", digit.repeat(64), archive(target)));
+    }
+    refused(&["--no-readme"], "--no-intel-mac");
+    refused(&["--no-intel-mac"], "--no-readme");
+    let (code, out, err) = run(&flags);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains(&format!("{mac}\"\n  sha256 \"{}\"", sha(&mac))) && !out.contains("README"), "{out}");
+    // `--out` writes the same, and a refusal leaves the file that is there.
+    assert_eq!(run(&[&flags[..], &["--out", "my-tool.rb"]].concat()), (Some(0), String::new(), String::new()));
+    let written = || std::fs::read_to_string(root.join("my-tool.rb")).expect("read");
+    assert_eq!(written(), out);
+
+    // A second source that agrees is fine; one that doesn't is refused.
+    write("SHA256SUMS", &mac_sum);
+    assert_eq!(run(&flags).0, Some(0));
+    write("SHA256SUMS", &format!("{}  {mac}\n", "4".repeat(64)));
+    refused(&[&flags[..], &["--out", "my-tool.rb"]].concat(), "says");
+    assert_eq!(written(), out);
+    std::fs::remove_file(root.join("dist/SHA256SUMS")).expect("remove");
+    // A checksum file that names another file than its own.
+    write("other.tar.gz.sha256", &mac_sum);
+    refused(&flags, "not other.tar.gz");
+    std::fs::remove_file(root.join("dist/other.tar.gz.sha256")).expect("remove");
+    // An archive without its checksum could be the one to take.
+    let gnu = archive("x86_64-unknown-linux-gnu");
+    write(&gnu, "");
+    refused(&flags, "but no checksum for it");
+    std::fs::remove_file(root.join("dist").join(&gnu)).expect("remove");
+    // The archive isn't what its checksum says, or doesn't hold the binary.
+    write(&format!("{mac}.sha256"), &format!("{}  {mac}\n", "4".repeat(64)));
+    refused(&flags, "its checksum says");
+    std::fs::rename(root.join("my-tool"), root.join("other")).expect("rename");
+    let tar = Command::new("tar").arg("-czf").arg(root.join("dist").join(&mac)).arg("-C").arg(&root).arg("other").status();
+    assert!(tar.expect("run tar").success());
+    write(&format!("{mac}.sha256"), &format!("{}  {mac}\n", sha(&mac)));
+    refused(&flags, "doesn't hold my-tool");
 }
 
 /// `notes` gives a version's section whole: a fence, a comment and a heading that names no release are body, and
