@@ -1,7 +1,7 @@
 [package]
 name = "release-plan"
 description = "Decides what a push, tag or pull request would release, before anything builds."
-version = "0.4.9"
+version = "0.4.10"
 edition = "2024"
 rust-version = "1.99"
 license = "FSL-1.1-ALv2"
