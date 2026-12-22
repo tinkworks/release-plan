@@ -10,7 +10,7 @@ use semver::Version;
 
 use release_plan::{
     Changelog, Event, Policy, TagFormat, advance, apicommit, binstall, brew, bump, decide_with, fragments, gather, init, license, lock,
-    manifest, notes, package, pick, preflight, publish, release, scope,
+    manifest, members, notes, package, pick, preflight, publish, release, scope,
 };
 
 #[derive(Parser)]
@@ -705,7 +705,34 @@ fn release_event(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
         None => decide_with(&version, &event, None, &format)?,
     };
     print!("{decision}");
+    // Only the root's version was decided. Say which members have their own, on stderr, so that the exit code and what
+    // a workflow reads stay as they were.
+    match members::own_versions(&text, &version, |path| read_if_there(&root.join(path)), |dir| directories(&root.join(dir))) {
+        Ok(found) => {
+            if let Some(note) = members::note(&version, &found) {
+                eprintln!("note: {note}");
+            }
+        }
+        Err(e) => eprintln!(
+            "note: can't tell which workspace members have versions of their own: {}",
+            format!("{e:#}").replace(['\r', '\n'], " ")
+        ),
+    }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The names of the directories in `dir`, symbolic links to one too.
+fn directories(dir: &Path) -> anyhow::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        let entry = entry.with_context(|| format!("read {}", dir.display()))?;
+        if entry.path().is_dir()
+            && let Ok(name) = entry.file_name().into_string()
+        {
+            names.push(name);
+        }
+    }
+    Ok(names)
 }
 
 /// The files a bump writes, and so the ones its commit carries.

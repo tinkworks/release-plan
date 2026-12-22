@@ -17,6 +17,8 @@
 //! `apicommit` builds the commit and pull request `bump --open-pr` makes through that API, and `publish` decides
 //! which workspace crates are pending on crates.io.
 //!
+//! Only the root manifest's version is decided. [`members`] names the workspace members whose versions are their own.
+//!
 //! [`TagFormat`] says how release tags are named, `v{version}` unless told otherwise; [`decide_with`] decides with one.
 //!
 //! Manifests, changelogs and tags can come from strangers. The work grows in proportion to their length, so limit that for
@@ -61,6 +63,7 @@ pub mod init;
 pub mod license;
 pub mod lock;
 pub mod manifest;
+pub mod members;
 #[cfg(test)]
 mod model;
 #[cfg(feature = "cli")]
