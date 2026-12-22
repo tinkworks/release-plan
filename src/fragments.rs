@@ -739,6 +739,26 @@ mod tests {
         assert_eq!(check_unreleased(flush), [want], "as deep and naming a release: where Unreleased ends can't be told");
     }
 
+    /// A block under Unreleased that holds a shallower heading naming a release the parser can't read (`# 1.1`) would
+    /// end Unreleased there, outside it: where the entry ends can't be told, so check and cut refuse it. A shallower
+    /// heading that names none (a shell comment) is fine.
+    #[test]
+    fn a_block_with_a_shallower_heading_naming_a_release_is_refused() {
+        for hidden in ["# 1.1", "# Version 1.1.0", "# [Unreleased]"] {
+            for (open, close) in [("```sh", "```"), ("   ```sh", "   ```"), ("<!--", "-->")] {
+                let text = format!("## [Unreleased]\n\n### Added\n\n- a\n\n{open}\n{hidden}\n{close}\n\n## [0.1.0]\n\n- old\n");
+                let want = format!("a comment or code block under Unreleased hides a release heading: {hidden:?}");
+                assert_eq!(check_unreleased(&text), std::slice::from_ref(&want), "{text:?}");
+                let got = cut(&text, &[], &[], &v("0.2.0"), "2026-12-21").map_err(|e| e.to_string());
+                assert_eq!(got, Err(want), "{text:?}");
+            }
+        }
+        for hidden in ["# install", "# Notes"] {
+            let text = format!("## [Unreleased]\n\n### Added\n\n```sh\n{hidden}\n```\n\n## [0.1.0]\n\n- old\n");
+            assert_eq!(check_unreleased(&text), Vec::<String>::new(), "{text:?}");
+        }
+    }
+
     /// Random text and fragments, against a model written from the parts rather than parsed back from the text.
     mod props {
         use super::*;
