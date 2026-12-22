@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 
 use crate::Error;
 use crate::gather::{is_sha, one};
+use crate::tag::TagFormat;
 
 /// A file the commit carries: its path in the tree, and what is in it now.
 #[derive(Clone, Copy, Debug)]
@@ -113,19 +114,61 @@ pub fn branch_name(name: &str) -> Result<String, Error> {
     Ok(name.to_owned())
 }
 
-/// The pull request's title, as the workflow wrote it.
+/// The pull request's title, as the workflow wrote it, naming the released version's tag `v<released>`.
 pub fn pr_title(next: &Version, released: &Version) -> String {
-    format!("Bump to {next} after v{released}")
+    title(next, &TagFormat::default().name(released))
+}
+
+/// [`pr_title`], naming the released version's tag as `format` says.
+///
+/// # Errors
+///
+/// When the tag has a character other than an ASCII letter or digit, `.`, `-`, `_`, `+` or `/` (see [`pr_body_with`]).
+pub fn pr_title_with(next: &Version, released: &Version, format: &TagFormat) -> Result<String, Error> {
+    Ok(title(next, &plain_tag(released, format)?))
 }
 
 /// The pull request's body, the workflow's words: what moved, and that the release lock stays until it merges.
 pub fn pr_body(next: &Version, released: &Version, files: &[String]) -> String {
+    body_text(next, &TagFormat::default().name(released), files)
+}
+
+/// [`pr_body`], naming the released version's tag as `format` says.
+///
+/// # Errors
+///
+/// When the tag has a character other than an ASCII letter or digit, `.`, `-`, `_`, `+` or `/`. The title and body
+/// go to GitHub as they are, and a workflow may read them: `$`, a backtick or a quote could mean something to a shell
+/// that a workflow pastes the title into, `@` and `#` mention people and link issues in a body, and `<` starts HTML.
+pub fn pr_body_with(next: &Version, released: &Version, files: &[String], format: &TagFormat) -> Result<String, Error> {
+    Ok(body_text(next, &plain_tag(released, format)?, files))
+}
+
+fn title(next: &Version, tag: &str) -> String {
+    format!("Bump to {next} after {tag}")
+}
+
+fn body_text(next: &Version, tag: &str, files: &[String]) -> String {
     format!(
-        "v{released} is out. This moves main to {next} ({}), so main carries the next version again.\n\nUntil it \
+        "{tag} is out. This moves main to {next} ({}), so main carries the next version again.\n\nUntil it \
          merges, the release lock (release-in-progress) stays and a new release is refused. Merge it, then dispatch \
          Release. Its `ci` checks only that this diff moves versions; if main moved under it, re-run this run's bump job.",
         files.join(", ")
     )
+}
+
+/// The released version's tag, refused when it has a character the title and body shouldn't carry as it is.
+fn plain_tag(released: &Version, format: &TagFormat) -> Result<String, Error> {
+    let tag = format.name(released);
+    if tag.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._+/".contains(&b)) {
+        Ok(tag)
+    } else {
+        Err(Error(format!(
+            "the tag `{}` can't stand in the bump pull request's title and body as it is: only ASCII letters and digits, \
+             `.`, `-`, `_`, `+` and `/`",
+            tag.escape_debug()
+        )))
+    }
 }
 
 /// The SHA a created tree or commit answers with.
@@ -263,6 +306,46 @@ mod tests {
              refused. Merge it, then dispatch Release. Its `ci` checks only that this diff moves versions; if main \
              moved under it, re-run this run's bump job."
         );
+    }
+
+    #[test]
+    fn the_pull_requests_words_name_the_tag_in_the_format() {
+        let (next, released) = (Version::new(0, 4, 1), Version::new(0, 4, 0));
+        let files = ["Cargo.toml".to_owned(), "Cargo.lock".to_owned()];
+        let default = TagFormat::default();
+        assert_eq!(pr_title_with(&next, &released, &default).unwrap(), pr_title(&next, &released), "byte for byte");
+        assert_eq!(pr_body_with(&next, &released, &files, &default).unwrap(), pr_body(&next, &released, &files), "byte for byte");
+        for (format, tag) in [("{version}", "0.4.0"), ("v/{version}", "v/0.4.0"), ("tool_v{version}-final", "tool_v0.4.0-final")] {
+            let format = TagFormat::parse(format).unwrap();
+            assert_eq!(pr_title_with(&next, &released, &format).unwrap(), format!("Bump to 0.4.1 after {tag}"));
+            let body = pr_body_with(&next, &released, &files, &format).unwrap();
+            assert!(body.starts_with(&format!("{tag} is out. This moves main to 0.4.1 (Cargo.toml, Cargo.lock),")), "{body}");
+            assert_eq!(body.replacen(tag, "v0.4.0", 1), pr_body(&next, &released, &files), "only the tag differs");
+        }
+    }
+
+    #[test]
+    fn a_tag_the_words_cant_carry_as_it_is_is_refused() {
+        let (next, released) = (Version::new(0, 4, 1), Version::new(0, 4, 0));
+        // Each is a tag git accepts, so `TagFormat::parse` takes it; the title and body don't.
+        for format in [
+            "$(id){version}",
+            "`id`{version}",
+            "v{version};x",
+            "a&b{version}",
+            "a|{version}",
+            "<b>{version}",
+            "'{version}'",
+            "\"{version}\"",
+        ]
+        .into_iter()
+        .chain(["@team-{version}", "#1-{version}", "v{version}!", "é{version}", "v{version}%0A", "(v){version}", "a=b{version}"])
+        {
+            let format = TagFormat::parse(format).unwrap();
+            let err = pr_title_with(&next, &released, &format).unwrap_err().to_string();
+            assert!(err.contains("can't stand in the bump pull request's title and body"), "{format}: {err}");
+            assert!(pr_body_with(&next, &released, &[], &format).is_err(), "{format}");
+        }
     }
 
     #[test]

@@ -187,7 +187,8 @@ enum Cmd {
         released: semver::Version,
         /// Also commit those files through the git data API, move `--branch` to the commit, and open or update its
         /// pull request against `--base`. Reads and writes GitHub through `gh`; the repository is `$GITHUB_REPOSITORY`
-        /// or the `origin` remote, as `gather` reads it.
+        /// or the `origin` remote, as `gather` reads it. The title and body name the released version's tag in
+        /// `--tag-format`.
         #[arg(long = "open-pr")]
         open_pr: bool,
         /// The branch the bump commit is put on.
@@ -200,6 +201,8 @@ enum Cmd {
         /// `binary.json` copied from the released version's tag. Repeatable.
         #[arg(long = "include", value_name = "PATH")]
         includes: Vec<String>,
+        #[command(flatten)]
+        tag_format: TagFormatArg,
     },
     /// Whether the diff between two revisions only moves versions, as the bump after a release does.
     Scope {
@@ -590,10 +593,13 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Advance { branch, commits } => advance_branch(root, &branch, &commits),
-        Cmd::Bump { released, open_pr, branch, base, includes } => {
+        Cmd::Bump { released, open_pr, branch, base, includes, tag_format } => {
             let bumped = bump_write(root, &released)?;
             let (mut changed, mut pr) = (bumped.changed.clone(), None);
-            if open_pr && let Some((number, committed)) = bump_open_pr(root, &released, &bumped.next, &branch, &base, &includes)? {
+            if open_pr
+                && let Some((number, committed)) =
+                    bump_open_pr(root, &released, &bumped.next, &branch, &base, &includes, &tag_format.format)?
+            {
                 changed = committed;
                 pr = Some(number);
             }
@@ -766,9 +772,11 @@ fn bump_open_pr(
     branch: &str,
     base: &str,
     includes: &[String],
+    format: &TagFormat,
 ) -> anyhow::Result<Option<(u64, Vec<String>)>> {
     let branch = apicommit::branch_name(branch).context("--branch")?;
     let base = apicommit::branch_name(base).context("--base")?;
+    let title = apicommit::pr_title_with(next, released, format).context("--tag-format")?;
     let dirty = git(root, &["diff", "--name-only", "-z", "--"])?;
     let dirty: Vec<String> = dirty.split_terminator('\0').filter(|p| !p.is_empty()).map(ToOwned::to_owned).collect();
     for include in includes {
@@ -800,7 +808,7 @@ fn bump_open_pr(
     let files: Vec<apicommit::File<'_>> = paths.iter().zip(&texts).map(|(path, content)| apicommit::File { path, content }).collect();
     let tip = git(root, &["rev-parse", "HEAD"])?.trim().to_owned();
     let base_tree = git(root, &["rev-parse", "HEAD^{tree}"])?.trim().to_owned();
-    let title = apicommit::pr_title(next, released);
+    let body = apicommit::pr_body_with(next, released, &paths, format).context("--tag-format")?;
     let tree_text = gh_input(
         root,
         &["api", "--method", "POST", &format!("{api}/git/trees"), "--input", "-"],
@@ -816,7 +824,7 @@ fn bump_open_pr(
     .context("create the bump commit")?;
     let commit = apicommit::created_sha(&commit_text, "the created commit").context("create the bump commit")?;
     move_branch(root, &api, &branch, &commit)?;
-    let number = open_or_edit_pr(root, &slug, &branch, &base, next, released, &paths)?;
+    let number = open_or_edit_pr(root, &slug, &branch, &base, &title, &body)?;
     Ok(Some((number, paths)))
 }
 
@@ -838,44 +846,16 @@ fn move_branch(root: &Path, api: &str, branch: &str, commit: &str) -> anyhow::Re
 }
 
 /// The bump pull request against `base` on `branch`: edited when one is open, opened when none is.
-fn open_or_edit_pr(
-    root: &Path,
-    slug: &str,
-    branch: &str,
-    base: &str,
-    next: &Version,
-    released: &Version,
-    paths: &[String],
-) -> anyhow::Result<u64> {
-    let title = apicommit::pr_title(next, released);
+fn open_or_edit_pr(root: &Path, slug: &str, branch: &str, base: &str, title: &str, body: &str) -> anyhow::Result<u64> {
     let listed = gh(root, &["pr", "list", "--repo", slug, "--head", branch, "--base", base, "--state", "open", "--json", "number"])
         .context("list the bump pull request")?;
     if let Some(number) = apicommit::first_pr_number(&listed).context("list the bump pull request")? {
-        gh(
-            root,
-            &["pr", "edit", &number.to_string(), "--repo", slug, "--title", &title, "--body", &apicommit::pr_body(next, released, paths)],
-        )
-        .context("update the bump pull request")?;
+        gh(root, &["pr", "edit", &number.to_string(), "--repo", slug, "--title", title, "--body", body])
+            .context("update the bump pull request")?;
         return Ok(number);
     }
-    let created = gh(
-        root,
-        &[
-            "pr",
-            "create",
-            "--repo",
-            slug,
-            "--head",
-            branch,
-            "--base",
-            base,
-            "--title",
-            &title,
-            "--body",
-            &apicommit::pr_body(next, released, paths),
-        ],
-    )
-    .context("open the bump pull request")?;
+    let created = gh(root, &["pr", "create", "--repo", slug, "--head", branch, "--base", base, "--title", title, "--body", body])
+        .context("open the bump pull request")?;
     apicommit::pr_number_from_url(&created).context("open the bump pull request")
 }
 

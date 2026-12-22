@@ -1458,6 +1458,38 @@ fn bump_open_pr_makes_the_commit_and_pull_request_through_the_api() {
 
 #[cfg(unix)]
 #[test]
+fn bump_open_pr_names_the_tag_in_the_tag_format() {
+    let root = tool("bump-open-pr-format", "0.4.0", "0.3.0");
+    git(&root, &["remote", "add", "origin", "https://github.com/example/repo.git"]);
+    let path = bump_pr_fixtures(&root);
+    let fx = root.join("fake-gh");
+    let run = |args: &[&str]| release_plan_with_path(&root, args, &path, &[("GITHUB_REPOSITORY", "example/repo")]);
+
+    for (format, tag) in [("{version}", "0.4.0"), ("v/{version}", "v/0.4.0")] {
+        std::fs::write(fx.join("calls.log"), "").expect("clear calls");
+        let (code, out, err) = run(&["bump", "--released", "0.4.0", "--open-pr", "--tag-format", format]);
+        assert_eq!((code, out.as_str()), (Some(0), "version=0.4.1\nchanged=Cargo.toml Cargo.lock README.md\npr=77\n"), "{format}: {err}");
+        let commit = std::fs::read_to_string(fx.join("body-repos_example_repo_git_commits.json")).expect("read commit");
+        assert!(commit.contains(&format!("\"Bump to 0.4.1 after {tag}\"")), "{format}: {commit}");
+        let calls = std::fs::read_to_string(fx.join("calls.log")).expect("read calls");
+        assert!(calls.contains(&format!("Bump to 0.4.1 after {tag} --body {tag} is out.")), "{format}: {calls}");
+        assert!(!calls.contains("v0.4.0"), "{format}: {calls}");
+    }
+
+    // A tag git takes but the title and body shouldn't carry: refused before anything is sent.
+    std::fs::write(fx.join("calls.log"), "").expect("clear calls");
+    let (code, out, err) = run(&["bump", "--released", "0.4.0", "--open-pr", "--tag-format", "$(id){version}"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("--tag-format") && err.contains("the tag `$(id)0.4.0` can't stand in the bump pull request's title"), "{err}");
+    assert_eq!(std::fs::read_to_string(fx.join("calls.log")).expect("read calls"), "");
+    // A format `parse` refuses is clap's error, as for every command that takes the flag.
+    let (code, _, err) = run(&["bump", "--released", "0.4.0", "--tag-format", "v"]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("has no `{version}`"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
 fn bump_open_pr_refuses_other_changes_and_commits_the_included_ones() {
     let root = tool("bump-open-pr-dirty", "0.4.0", "0.3.0");
     git(&root, &["remote", "add", "origin", "https://github.com/example/repo.git"]);
