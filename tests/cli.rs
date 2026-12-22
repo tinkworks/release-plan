@@ -1629,6 +1629,19 @@ fn the_release_helpers_answer_from_the_tree() {
     );
     assert!(out.contains(&format!("sha256 \"{}\"", "1".repeat(64))) && out.contains("bin.install \"my-tool\""), "{out}");
 
+    // The class is the one Homebrew looks for, and a name that gives none is refused, unless `--class` has another.
+    let brew = |repo: &str, more: &[&str]| {
+        let args = ["brew", "--tag", "v0.4.0", "--repo", repo, "--sums", "SHA256SUMS", "--desc", "Do things", "--binary", "my-tool"];
+        release_plan_err(&root, &[&args[..], more].concat())
+    };
+    let (code, out, err) = brew("example/MyTool", &[]);
+    assert!(code == Some(0) && out.starts_with("class Mytool < Formula\n"), "{out}{err}");
+    let (code, out, err) = brew("example/my--tool", &[]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("\"my--tool\"") && err.contains("\"My-Tool\""), "{err}");
+    let (code, out, err) = brew("example/my--tool", &["--class", "MyTool"]);
+    assert!(code == Some(0) && out.starts_with("class MyTool < Formula\n"), "{out}{err}");
+
     // The notes: the version's section, the commits since the previous tag, and the install text.
     let notes = tool("carry-notes", "0.1.0", "0.0.1");
     git(&notes, &["tag", "v0.1.0"]);

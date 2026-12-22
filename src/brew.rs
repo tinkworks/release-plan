@@ -29,16 +29,36 @@ pub struct Formula<'a> {
     pub license: &'a str,
 }
 
-/// The Ruby class name for a repository, `rust-build` being `RustBuild`: each `-`, `_` or `.` starts a capital.
+/// The class Homebrew looks for in the formula named after a repository, `rust-build` being `RustBuild`. It is what
+/// Homebrew's `Formulary.class_s` gives: capitals become small first, so `AcmeTools` is `Acmetools`.
+///
+/// Not every name gives one that Ruby takes, `acme-` being `Acme-`; [`render`] refuses such a class.
 pub fn class_name(repo: &str) -> String {
-    let name = repo.rsplit('/').next().unwrap_or(repo);
-    name.split(['-', '_', '.'])
-        .filter(|part| !part.is_empty())
-        .map(|part| {
-            let mut chars = part.chars();
-            chars.next().map_or_else(String::new, |first| first.to_ascii_uppercase().to_string() + chars.as_str())
-        })
-        .collect()
+    let name = repo.rsplit('/').next().unwrap_or(repo).to_ascii_lowercase();
+    let mut class = String::with_capacity(name.len() + 1);
+    let mut chars = name.chars().peekable();
+    class.extend(chars.next_if(char::is_ascii_alphanumeric).map(|first| first.to_ascii_uppercase()));
+    while let Some(c) = chars.next() {
+        // A separator goes only together with the letter or digit after it: the first of two stays, and one at the end.
+        let next = if matches!(c, '-' | '_' | '.') { chars.next_if(char::is_ascii_alphanumeric) } else { None };
+        class.push(match (c, next) {
+            (_, Some(next)) => next.to_ascii_uppercase(),
+            ('+', None) => 'x',
+            (c, None) => c,
+        });
+    }
+    // `openssl@3` is `OpensslAT3`; only the first such `@` is replaced.
+    if let Some(before) = class.as_bytes().windows(3).position(|w| w[1] == b'@' && w[2].is_ascii_digit()) {
+        class.replace_range(before + 1..before + 2, "AT");
+    }
+    class
+}
+
+/// Whether Ruby takes `class` as a class's name, by the rule of `brew create`. `BEGIN` and `END` are Ruby's own words.
+fn is_ruby_class(class: &str) -> bool {
+    class.starts_with(|c: char| c.is_ascii_uppercase())
+        && class.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !matches!(class, "BEGIN" | "END")
 }
 
 /// The SHA-256 `sums` (a `SHA256SUMS` file: `<sha>  <file>` a line) gives `file`.
@@ -323,8 +343,17 @@ fn check(f: &Formula<'_>) -> Result<(), Error> {
     if !plain(f.binary) {
         return Err(Error(format!("the binary {:?} isn't a plain name", f.binary)));
     }
-    if !(f.class.starts_with(|c: char| c.is_ascii_uppercase()) && f.class.bytes().all(|b| b.is_ascii_alphanumeric())) {
-        return Err(Error(format!("the class {:?} isn't a Ruby class name", f.class)));
+    if !is_ruby_class(f.class) {
+        let name = f.repo.rsplit('/').next().unwrap_or(f.repo);
+        return Err(Error(if f.class == class_name(name) {
+            format!(
+                "Homebrew can't load a formula named {name:?}: it looks for the class {:?}, which isn't a Ruby class name. \
+                 Give the formula another name, and --class the class for it",
+                f.class
+            )
+        } else {
+            format!("the class {:?} isn't a Ruby class name", f.class)
+        }));
     }
     if !(f.homepage.starts_with("https://") || f.homepage.starts_with("http://")) || !f.homepage.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(Error(format!("the homepage {:?} isn't a URL", f.homepage)));
@@ -397,13 +426,62 @@ mod tests {
                         3333333333333333333333333333333333333333333333333333333333333333  rb-1.2.3-aarch64-unknown-linux-gnu.tar.gz\n\
                         4444444444444444444444444444444444444444444444444444444444444444  rb-1.2.3-x86_64-unknown-linux-gnu.tar.gz\n";
 
+    /// The classes are what `Formulary.class_s` of Homebrew 7.0.22 gave on 2026-12-22.
     #[test]
-    fn the_class_is_each_part_capitalized() {
-        for (repo, want) in
-            [("rust-build", "RustBuild"), ("tinkworks/release-plan", "ReleasePlan"), ("one_unit", "OneUnit"), ("ci-setup", "CiSetup")]
-        {
+    fn the_class_is_the_one_homebrew_looks_for() {
+        for (repo, want) in [
+            ("rust-build", "RustBuild"),
+            ("tinkworks/release-plan", "ReleasePlan"),
+            ("one_unit", "OneUnit"),
+            ("shell.fm", "ShellFm"),
+            ("acme-2go.cli", "Acme2goCli"),
+            ("you/AcmeTools", "Acmetools"),
+            ("you/ACME-tools", "AcmeTools"),
+            ("ACME", "Acme"),
+            ("a-B-c", "ABC"),
+            ("7zip", "7zip"),
+            ("_acme", "Acme"),
+            ("acme_", "Acme_"),
+            ("acme__tools", "Acme_Tools"),
+            ("acme--tools", "Acme-Tools"),
+            ("acme-.tools", "Acme-Tools"),
+            ("acme-", "Acme-"),
+            ("foo++", "Fooxx"),
+            ("foo-+x", "Foo-xx"),
+            ("+a", "xa"),
+            ("openssl@1.1", "OpensslAT11"),
+            ("a@-1", "AAT1"),
+            ("a@@1", "A@AT1"),
+            ("a@1@2", "AAT1@2"),
+            ("a@b", "A@b"),
+            ("@1", "@1"),
+            ("", ""),
+        ] {
             assert_eq!(class_name(repo), want, "{repo}");
         }
+    }
+
+    #[test]
+    fn a_name_that_gives_no_ruby_class_is_refused() {
+        let mut all = Sums::default();
+        all.add("test", SUMS).unwrap();
+        let archives = Archives::find(&rust_build(), &all, true).unwrap();
+        let try_with =
+            |repo: &str, class: &str| render(&Formula { repo, class, ..rust_build() }, &archives, true).map_err(|e| e.to_string());
+        for name in ["acme--tools", "acme-", "acme.", "7zip", "b-e-g-i-n", "E-n-d"] {
+            let repo = format!("you/{name}");
+            let error = try_with(&repo, &class_name(&repo)).unwrap_err();
+            assert!(error.contains(&format!("{name:?}")) && error.contains(&format!("{:?}", class_name(name))), "{error}");
+            assert!(error.contains("--class"), "{error}");
+            // The formula can have another name than the repository.
+            assert!(try_with(&repo, "Acme").unwrap().starts_with("class Acme < Formula\n"), "{name}");
+        }
+        for name in ["acme__tools", "acme_", "begin", "end", "AcmeTools"] {
+            let class = class_name(name);
+            let got = try_with(&format!("you/{name}"), &class).unwrap();
+            assert!(got.starts_with(&format!("class {class} < Formula\n")), "{got}");
+        }
+        assert_eq!(try_with("you/acme", "END").unwrap_err(), "the class \"END\" isn't a Ruby class name");
     }
 
     #[test]
