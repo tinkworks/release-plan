@@ -256,7 +256,11 @@ pub fn render(f: &Formula<'_>, archives: &Archives, readme: bool) -> Result<Stri
 pub fn render_with(f: &Formula<'_>, archives: &Archives, readme: bool, format: &TagFormat) -> Result<String, Error> {
     check(f)?;
     let version = Version::parse(f.version).map_err(|e| Error(format!("the version {:?}: {e}", f.version)))?;
-    let base = format!("https://github.com/{}/releases/download/{}", f.repo, format.name(&version));
+    let tag = format.name(&version);
+    if !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._+@/".contains(&b)) {
+        return Err(Error(format!("the tag `{}` can't stand in a download URL as it is", tag.escape_debug())));
+    }
+    let base = format!("https://github.com/{}/releases/download/{tag}", f.repo);
     let source =
         |archive: &Archive, indent: &str| format!("{indent}url \"{base}/{}\"\n{indent}sha256 \"{}\"\n", archive.released, archive.sha);
     // Homebrew reads a release's version from the URL and calls a line for it redundant; a prerelease's it can misread.
@@ -448,6 +452,9 @@ mod tests {
         for (format, dir) in [("{version}", "/download/1.2.3/"), ("v/{version}", "/download/v/1.2.3/")] {
             let got = render_with(&f, &archives, true, &TagFormat::parse(format).unwrap()).unwrap();
             assert_eq!(got.matches(dir).count(), 4, "{format}: {got}");
+        }
+        for format in ["a\"b{version}", "#$0{version}", "a%2f{version}", "x#{version}"] {
+            assert!(render_with(&f, &archives, true, &TagFormat::parse(format).unwrap()).is_err(), "{format}");
         }
     }
 

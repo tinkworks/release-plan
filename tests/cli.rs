@@ -2378,6 +2378,15 @@ fn tags_that_are_not_versions_are_not_read_and_alone_are_an_error() {
     let (code, out, err) = decided(&root, &["push", "--before", "HEAD^"]);
     assert_eq!((code, out.as_str()), (Some(2), ""));
     assert!(err.contains("there are tags, such as `nightly`, but none is named `v{version}`"), "{err}");
+    // A push or a pull request that leaves the version alone releases nothing, so it doesn't need them.
+    assert_eq!(
+        decided(&root, &["push", "--before", "HEAD"]).1,
+        "mode=skip why=the version is still 1.1.0, and there is no v1.1.0 tag here"
+    );
+    assert_eq!(decided(&root, &["pr", "--branch", "x", "--base", "HEAD"]).0, Some(0));
+    // The way to a first release: a tag in the format on an earlier commit.
+    git(&root, &["tag", "v0.0.0", "HEAD^"]);
+    assert_eq!(decided(&root, &["push", "--before", "HEAD^"]).1, "mode=release why=the version went from 1.0.0 to 1.1.0");
 }
 
 #[test]
@@ -2385,8 +2394,10 @@ fn two_formats_in_one_history_read_only_the_one_given() {
     // v1.0.0 and v1.1.0 were released before the format became `{version}`.
     let root = tagged_repo("tag-format-two", &["v1.0.0"], &["v1.1.0"]);
     let nushell = |args: &[&str]| decided(&root, &[args, &["--tag-format", "{version}"]].concat());
-    // None in the new format yet.
-    assert_eq!(nushell(&["push", "--before", "HEAD"]).0, Some(2));
+    // None in the new format yet. A version that stays the same releases nothing, whatever the tags are.
+    assert_eq!(nushell(&["push", "--before", "HEAD"]).1, "mode=skip why=the version is still 1.1.0, and there is no 1.1.0 tag here");
+    assert_eq!(nushell(&["push", "--before", "HEAD^"]).0, Some(2));
+    assert_eq!(nushell(&["push", "--untagged", "--before", "HEAD"]).0, Some(2));
     // One in each: the version that is out under the old one alone is refused, not released again.
     git(&root, &["tag", "1.0.0", "HEAD^"]);
     let (code, out, err) = nushell(&["push", "--before", "HEAD^"]);

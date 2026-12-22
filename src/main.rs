@@ -639,7 +639,7 @@ fn release_event(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
             let format = tag_format.format;
             ensure_all_tags(root)?;
             let policy = policy(root, &untagged, &format)?;
-            let (before, tagged) = compare_with(root, &before, &version, &format)?;
+            let (before, tagged) = compare_with(root, &before, &version, &policy, &format)?;
             (Event::Push { before, tagged, policy }, changelog, format)
         }
         Cmd::Pr { branch, base, build_paths, release_prefix, untagged, tag_format, changelog } => {
@@ -649,7 +649,7 @@ fn release_event(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
             let fork = git(root, &["merge-base", "--end-of-options", &base, "HEAD"])
                 .with_context(|| format!("can't find the merge base of `{base}` and HEAD"))?;
             let fork = fork.trim();
-            let (before, tagged) = compare_with(root, fork, &version, &format)?;
+            let (before, tagged) = compare_with(root, fork, &version, &policy, &format)?;
             let changed = git(root, &["diff", "--name-only", "--no-renames", "-z", "--end-of-options", fork, "HEAD", "--"])?;
             let changed: Vec<&str> = changed.split_terminator('\0').collect();
             let build_change = changed.iter().find(|p| build_paths.iter().any(|b| covers(b, p))).map(|p| (*p).to_owned());
@@ -2174,9 +2174,10 @@ fn render_notes(
     let version = format.version(tag).with_context(|| format!("--tag `{tag}` isn't {}", format.shape()))?.to_string();
     let version = version.as_str();
     // Tags in another format would leave the notes without the previous release: refused, not guessed.
-    format.newest(local_tags(root)?.iter().map(String::as_str)).with_context(|| tag_format_hint(format))?;
+    let tags = local_tags(root)?;
+    format.newest(tags.iter().map(String::as_str)).with_context(|| tag_format_hint(format))?;
     let rev = rev.unwrap_or(tag);
-    let prev = previous_tag(root, &format!("{rev}^"), format);
+    let prev = previous_tag(root, &format!("{rev}^"), &tags, format);
     let range = prev.as_ref().map_or_else(|| rev.to_owned(), |prev| format!("{prev}..{rev}"));
     let log = git(root, &["log", "--no-merges", "--format=%h%x09%s", &range])?;
     let commits: Vec<(String, String)> =
@@ -2190,27 +2191,19 @@ fn render_notes(
     Ok(ExitCode::SUCCESS)
 }
 
-/// The nearest tag in `format` that `rev` contains, as `git describe` finds it; `None` when there is none. A tag the
-/// glob matches that names no version (`vnext` for `v*`) is passed over, and the one behind it looked for.
-fn previous_tag(root: &Path, rev: &str, format: &TagFormat) -> Option<String> {
-    let glob = format.glob();
-    let mut skipped: Vec<String> = Vec::new();
-    loop {
-        let mut args = vec!["describe", "--tags", "--abbrev=0", "--match", glob.as_str()];
-        for name in &skipped {
-            args.extend(["--exclude", name.as_str()]);
-        }
-        args.push(rev);
-        let found = git(root, &args).ok()?.trim().to_owned();
-        if format.version(&found).is_some() {
-            return Some(found);
-        }
-        // Each pass excludes one more name, so this ends.
-        if skipped.contains(&found) {
-            return None;
-        }
-        skipped.push(found);
+/// The nearest of `tags` in `format` that `rev` contains, as `git describe` finds it; `None` when there is none. It is given
+/// each version's tag by name, not the format's glob, so a tag that names no version (`vnext` for `v*`) isn't found.
+fn previous_tag(root: &Path, rev: &str, tags: &[String], format: &TagFormat) -> Option<String> {
+    let mut args = vec!["describe", "--tags", "--abbrev=0"];
+    for tag in tags.iter().filter(|tag| format.version(tag).is_some()) {
+        args.extend(["--match", tag.as_str()]);
     }
+    // Without `--match`, git would take any tag.
+    if args.len() == 3 {
+        return None;
+    }
+    args.push(rev);
+    Some(git(root, &args).ok()?.trim().to_owned())
 }
 
 fn stdin_text() -> anyhow::Result<String> {
@@ -2333,13 +2326,24 @@ fn policy(root: &Path, untagged: &UntaggedArg, format: &TagFormat) -> anyhow::Re
 
 /// The version at `before`, and whether the current one has its tag. Without `--untagged`, which makes sure of the tags
 /// itself, they matter only to a version that changed, so one that didn't may have them unknown.
-fn compare_with(root: &Path, before: &str, version: &Version, format: &TagFormat) -> anyhow::Result<(Option<Version>, Option<bool>)> {
+fn compare_with(
+    root: &Path,
+    before: &str,
+    version: &Version,
+    policy: &Policy,
+    format: &TagFormat,
+) -> anyhow::Result<(Option<Version>, Option<bool>)> {
     let found = version_at(root, before)?;
     if let Ok(Some(same)) = &found
         && same == version
     {
-        // Without `--untagged`, only the reason mentions the tag here. A shallow clone may lack it, so don't call it missing there.
-        let tagged = if ensure_all_tags(root).is_ok() { Some(tag_exists(root, version, format)?) } else { None };
+        // Without `--untagged`, only the reason mentions the tag here: nothing is released, so tags in another format are no
+        // error. A shallow clone may lack the tag, so don't call it missing there.
+        let tagged = match policy {
+            _ if ensure_all_tags(root).is_err() => None,
+            Policy::Raised => Some(local_tags(root)?.contains(&format.name(version))),
+            Policy::Untagged { .. } => Some(tag_exists(root, version, format)?),
+        };
         return Ok((found?, tagged));
     }
     ensure_all_tags(root)?;

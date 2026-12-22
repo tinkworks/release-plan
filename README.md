@@ -66,9 +66,11 @@ are not read.
 
 A format that doesn't fit the repository would make every released version look new. So a command that reads the tags
 exits 2 when there are tags and none is in the format. One that looks for the version's tag (`push`, `pr`, `release`,
-`gather lock` and `gather tag`) also exits 2 when that tag is missing but a tag named `X.Y.Z` or `vX.Y.Z` names the same
-version: it may be out under another format. When you change the format, tag the newest release
-in the new one too. A repository with no tags at all releases its first version in any format.
+`gather lock` and `gather tag`) also exits 2 when that tag is missing but a tag named `X.Y.Z` or `vX.Y.Z` names the
+same version: it may be out under another format. A `push` or `pr` that leaves the version as it was, without
+`--untagged`, releases nothing and doesn't refuse. When you change the format, tag the newest release in the new one
+too. A repository with no tags at all releases its first version in any format; one with only other tags, such as
+`nightly`, needs a tag in the format on an earlier commit first, such as `v0.0.0`.
 
 A format without `{version}`, with it twice or with another brace, one that makes tag names git refuses (a space,
 `~ ^ : ? * [ \`, `..`, `@{`, a control character, a part that starts with `.` or ends with `.lock`, a `/` at either end
