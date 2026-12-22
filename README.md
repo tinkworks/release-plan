@@ -60,9 +60,10 @@ maintains an old version. Pass it only where:
 Release tags are `vX.Y.Z` unless `--tag-format` says otherwise: `{version}` once, where the version goes, as in
 `--tag-format '{version}'` for tags like `0.118.0` or `--tag-format 'v/{version}'` for `v/0.23.29`. Every command that
 reads or makes a tag takes it: `tag`, `push`, `pr`, `manual`, `pick`, `gather`, `release`, `notes`, `brew` and
-`init environments`. A tag names a version only when it is the format with a version in it, as semver writes it,
-prerelease and build metadata too (`1.2.0-rc.1`). Other tags, such as `nightly`, `v1.2`, or `1.2.0` under the default,
-are not read.
+`init environments`, and `bump`, whose `--open-pr` names the released version's tag
+without looking whether it exists. A tag names a version only when
+it is the format with a version in it, as semver writes it, prerelease and build metadata too (`1.2.0-rc.1`). Other
+tags, such as `nightly`, `v1.2`, or `1.2.0` under the default, are not read.
 
 A format that doesn't fit the repository would make every released version look new. So a command that reads the tags
 exits 2 when there are tags and none is in the format. One that looks for the version's tag (`push`, `pr`, `release`,
@@ -74,7 +75,9 @@ too. A repository with no tags at all releases its first version in any format; 
 
 A format without `{version}`, with it twice or with another brace, one that makes tag names git refuses (a space,
 `~ ^ : ? * [ \`, `..`, `@{`, a control character, a part that starts with `.` or ends with `.lock`, a `/` at either end
-or doubled, a trailing `.`), or one that starts with `-`, is refused with exit 2.
+or doubled, a trailing `.`), or one that starts with `-`, is refused with exit 2. `bump --open-pr` also refuses, with
+exit 2 and before it sends anything, a tag with a character other than an ASCII letter or digit, `.`, `-`, `_`, `+`
+or `/`: its pull request's title and body go to GitHub as they are, and a workflow may read them.
 
 A pull request is compared with its merge base with `--base`, not the base's tip, and asks what the push to main would
 decide once it is merged: a version that went up and has no tag rehearses, whatever the branch is called, and one that
@@ -270,7 +273,7 @@ pins of any of its own crate names.
 With `--open-pr` it also makes the commit and pull request, through the git data API with `gh`:
 
 ```bash
-release-plan bump --released 0.4.0 --open-pr [--branch release-bump] [--base main] [--include binary.json]
+release-plan bump --released 0.4.0 --open-pr [--branch release-bump] [--base main] [--include binary.json] [--tag-format 'v{version}']
 ```
 
 The commit's tree is the bump's files (and any `--include`d file) that differ from `HEAD`, on `HEAD`'s tree; the
@@ -278,7 +281,9 @@ branch is created at it or moved to it forcefully, as a rerun on a new `main` ti
 pull request against `--base` is opened, or edited if one is already open on that branch. It prints `pr=<number>`
 after `version=` and `changed=` (the committed files), or `pr=none` when nothing differs from `HEAD`. Any other
 change in the working tree is refused before anything is sent — commit or stash it first — and an `--include` that
-doesn't differ from `HEAD` is an error rather than quietly skipped. Taking or deleting the release lock stays the
+doesn't differ from `HEAD` is an error rather than quietly skipped. The commit and pull request are titled
+`Bump to <next> after <tag>`, `<tag>` the released version's tag in `--tag-format` (`v0.4.0` by default, `0.4.0` with
+`--tag-format '{version}'`), and the body starts `<tag> is out.` Taking or deleting the release lock stays the
 workflow's, as with `gather`.
 
 ### scope
