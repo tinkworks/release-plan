@@ -79,6 +79,8 @@ impl<'a> App<'a> {
 /// What a receipt says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ready {
+    /// The app's process.
+    pub pid: u32,
     /// How long the app took, from its start.
     pub ready_ms: u64,
 }
@@ -93,15 +95,28 @@ fn pid_in(file: &str, id: &str) -> Option<u32> {
     file.strip_prefix(id)?.strip_prefix('.')?.parse().ok()
 }
 
-/// Reads the receipt `file` of the app `id`. The error says how its text disagrees with its name.
+/// Reads the receipt `file` of the app `id`. The error says how its text disagrees with its name, or that the app
+/// only handed its launch over to a copy that already ran.
 pub fn ready(file: &str, id: &str, text: &str) -> Result<Ready, Error> {
     let json: serde_json::Value = serde_json::from_str(text).map_err(|e| Error(format!("the receipt {file} isn't JSON: {e}")))?;
-    let pid = pid_in(file, id).map(u64::from);
-    if pid.is_none() || json["pid"].as_u64() != pid || json["bundle_id"].as_str() != Some(id) {
+    let pid = pid_in(file, id).filter(|pid| json["pid"].as_u64() == Some(u64::from(*pid)) && json["bundle_id"].as_str() == Some(id));
+    let Some(pid) = pid else {
         return Err(Error(format!("the receipt {file} is for process {}, {}", json["pid"], json["bundle_id"])));
+    };
+    // An older Rune doesn't say the source.
+    if json["source"].as_str() == Some("forwarded") {
+        return Err(Error(format!("the receipt {file} is from a launch handed over to a copy of the app that already runs")));
     }
     let ready_ms = json["ready_ms"].as_u64().ok_or_else(|| Error(format!("the receipt {file} has no ready_ms")))?;
-    Ok(Ready { ready_ms })
+    Ok(Ready { pid, ready_ms })
+}
+
+/// Lavapipe's file among the Vulkan drivers `names`: the one for the target's architecture, or the one that names none.
+/// Another architecture's can't be loaded.
+pub fn lavapipe<'a>(names: &'a [String], target: &str) -> Option<&'a str> {
+    let arch = target.split('-').next()?;
+    let find = |want: String| names.iter().find(|name| **name == want).map(String::as_str);
+    find(format!("lvp_icd.{arch}.json")).or_else(|| find("lvp_icd.json".to_owned()))
 }
 
 #[cfg(test)]
@@ -151,10 +166,24 @@ mod tests {
             assert!(!is_receipt(other, "com.example.app", None), "{other}");
         }
         let text = r#"{"pid":12,"bundle_id":"com.example.app","ready_ms":412,"rune":"0.1.0"}"#;
-        assert_eq!(ready("com.example.app.12", "com.example.app", text).expect("a receipt"), Ready { ready_ms: 412 });
+        assert_eq!(ready("com.example.app.12", "com.example.app", text).expect("a receipt"), Ready { pid: 12, ready_ms: 412 });
         assert!(ready("com.example.app.13", "com.example.app", text).is_err());
         assert!(ready("com.example.app.12", "com.example.app", &text.replace("app\"", "other\"")).is_err());
         assert!(ready("com.example.app.12", "com.example.app", &text.replace("ready_ms", "ms")).is_err());
         assert!(ready("com.example.app.12", "com.example.app", "").is_err());
+        let source = |source: &str| text.replace("\"pid\"", &format!("\"source\":\"{source}\",\"pid\""));
+        assert!(ready("com.example.app.12", "com.example.app", &source("window")).is_ok());
+        assert!(ready("com.example.app.12", "com.example.app", &source("forwarded")).is_err());
+    }
+
+    #[test]
+    fn lavapipe_is_the_targets_own() {
+        let names = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        let both = names(&["intel_icd.x86_64.json", "lvp_icd.i686.json", "lvp_icd.x86_64.json"]);
+        assert_eq!(lavapipe(&both, "x86_64-unknown-linux-gnu"), Some("lvp_icd.x86_64.json"));
+        assert_eq!(lavapipe(&both, "i686-unknown-linux-gnu"), Some("lvp_icd.i686.json"));
+        assert_eq!(lavapipe(&both, "aarch64-unknown-linux-gnu"), None);
+        assert_eq!(lavapipe(&names(&["lvp_icd.json"]), "aarch64-unknown-linux-gnu"), Some("lvp_icd.json"));
+        assert_eq!(lavapipe(&names(&["intel_icd.json"]), "x86_64-unknown-linux-gnu"), None);
     }
 }

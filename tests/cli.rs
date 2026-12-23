@@ -1944,59 +1944,111 @@ fn write_sums(dist: &Path, file: &str) {
 const RECEIPT: &str = r#"receipt() { printf '{"pid":%s,"bundle_id":"%s","ready_ms":412,"rune":"0.1.0"}\n' "$$" "$1" > "$RUNE_READY_DIR/.t"; mv "$RUNE_READY_DIR/.t" "$RUNE_READY_DIR/$1.$$"; }
 "#;
 
-/// A desktop app for Linux: packaged like a tool, launched through `xvfb-run` until its receipt is there. Each stand-in
-/// app is a script, and `xvfb-run` one that starts it as a child, as the real one does.
+/// A stand-in for a desktop app, which is a script, packaged for `target` and smoke tested.
 #[cfg(unix)]
-#[test]
-fn smoke_launches_a_desktop_app_until_it_is_ready_and_stops_it() {
-    use std::os::unix::fs::PermissionsExt as _;
-    let root = tool("desktop-smoke", "0.4.0", "0.3.0");
-    let script = |path: &Path, text: &str| {
-        std::fs::write(path, format!("#!/bin/sh\n{text}")).expect("write");
+struct DesktopSmoke {
+    root: PathBuf,
+    path: PathBuf,
+    target: &'static str,
+}
+
+#[cfg(unix)]
+impl DesktopSmoke {
+    /// `xvfb-run` is a script too, that starts the app as a child and takes its time after it, as the real one does.
+    fn new(name: &str, target: &'static str) -> Self {
+        let root = tool(name, "0.4.0", "0.3.0");
+        std::fs::create_dir_all(root.join("bin")).expect("mkdir");
+        let path = PathBuf::from(format!("{}:{}", root.join("bin").display(), std::env::var("PATH").unwrap_or_default()));
+        let new = Self { root, path, target };
+        new.script("bin/xvfb-run", "[ \"$1\" = -a ] || exit 9\nshift\n\"$@\"\nstatus=$?\nsleep 1.5\nexit $status\n");
+        new
+    }
+
+    fn script(&self, path: &str, text: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = self.root.join(path);
+        std::fs::write(&path, format!("#!/bin/sh\n{text}")).expect("write");
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    };
-    std::fs::create_dir_all(root.join("bin")).expect("mkdir");
-    script(&root.join("bin/xvfb-run"), "[ \"$1\" = -a ] || exit 9\nshift\n\"$@\"\n");
-    let path = PathBuf::from(format!("{}:{}", root.join("bin").display(), std::env::var("PATH").unwrap_or_default()));
-    let names = ["--label", "0.4.0", "--target", "x86_64-unknown-linux-gnu", "--prefix", "demo-app"];
-    let app = ["--app", "Demo", "--bundle-id", "com.example.demo"];
-    let file = "demo-app-0.4.0-x86_64-unknown-linux-gnu.tar.gz";
-    // The exit code, stdout and stderr of a smoke test of an app that is this script; and its PID, which it notes.
-    let smoke = |body: &str, timeout: &str| {
-        let pid_file = root.join("pid");
-        script(&root.join("app"), &format!("{RECEIPT}echo $$ > '{}'\n{body}\n", pid_file.display()));
-        let package = [&["package", "--binary", "app", "--version", "0.4.0"][..], &names, &app].concat();
-        assert_eq!(release_plan(&root, &package), (Some(0), format!("archive=dist/{file}\n")));
-        write_sums(&root.join("dist"), file);
-        let args = [&["smoke", "--timeout", timeout][..], &names, &app].concat();
-        let result = release_plan_with_path(&root, &args, &path, &[("VK_ICD_FILENAMES", "/none.json")]);
+    }
+
+    fn args<'a>(&self, own: &[&'a str]) -> Vec<&'a str> {
+        let app = ["--label", "0.4.0", "--target", self.target, "--prefix", "demo-app", "--app", "Demo", "--bundle-id", "com.example.demo"];
+        [own, &app].concat()
+    }
+
+    fn file(&self) -> String {
+        format!("demo-app-0.4.0-{}.tar.gz", self.target)
+    }
+
+    /// The exit code, stdout and stderr for an app that does `body`, which must not run any more afterwards.
+    fn run(&self, body: &str, timeout: &str) -> (Option<i32>, String, String) {
+        let pid_file = self.root.join("pid");
+        self.script("app", &format!("{RECEIPT}echo $$ > '{}'\n{body}\n", pid_file.display()));
+        let package = self.args(&["package", "--binary", "app", "--version", "0.4.0"]);
+        assert_eq!(release_plan(&self.root, &package), (Some(0), format!("archive=dist/{}\n", self.file())));
+        write_sums(&self.root.join("dist"), &self.file());
+        let smoke = self.args(&["smoke", "--timeout", timeout]);
+        let result = release_plan_with_path(&self.root, &smoke, &self.path, &[("VK_ICD_FILENAMES", "/none.json")]);
         let pid = std::fs::read_to_string(&pid_file).expect("the app ran").trim().to_owned();
         let running = Command::new("ps").args(["-p", &pid, "-o", "stat="]).output().expect("ps");
         let stat = String::from_utf8_lossy(&running.stdout).trim().to_owned();
         assert!(stat.is_empty() || stat.starts_with('Z'), "the app still runs ({stat}) after: {body}");
         result
-    };
+    }
 
-    let (code, out, err) = smoke("receipt demo-app; exec sleep 100", "60");
-    assert_eq!((code, out), (Some(0), format!("smoke OK: {file} was ready after 412 ms\n")), "{err}");
-    // It doesn't listen to TERM.
-    assert_eq!(smoke("trap '' TERM; receipt demo-app; while :; do sleep 1; done", "60").0, Some(0));
-    let failed = |body: &str, timeout: &str, why: &str| {
-        let (code, out, err) = smoke(body, timeout);
+    fn passes(&self, body: &str) {
+        let (code, out, err) = self.run(body, "60");
+        assert_eq!((code, out), (Some(0), format!("smoke OK: {} was ready after 412 ms\n", self.file())), "{body}: {err}");
+    }
+
+    fn fails(&self, body: &str, timeout: &str, why: &str) {
+        let (code, out, err) = self.run(body, timeout);
         assert_eq!((code, out.as_str()), (Some(2), ""), "{body}: {err}");
         assert!(err.contains(why), "{body}: {err}");
-    };
-    failed("echo boom >&2; exit 3", "60", "boom");
-    failed("exit 3", "60", "exited before it was seen ready");
-    failed("exec sleep 100", "1", "no ready receipt for demo-app within 1 s");
-    failed("receipt another-app; exec sleep 100", "1", "there is another-app.");
-    failed("echo '{}' > \"$RUNE_READY_DIR/demo-app.$$\"; exec sleep 100", "60", "is for process null");
+    }
+}
+
+/// A desktop app for Linux: packaged like a tool, launched through `xvfb-run` until its receipt is there.
+#[cfg(unix)]
+#[test]
+fn smoke_launches_a_desktop_app_until_it_is_ready_and_stops_it() {
+    let smoke = DesktopSmoke::new("desktop-smoke", "x86_64-unknown-linux-gnu");
+    smoke.passes("receipt demo-app; exec sleep 100");
+    smoke.fails("echo boom >&2; exit 3", "60", "boom");
+    smoke.fails("exit 3", "60", "exited before it was seen ready");
+    smoke.fails("exec sleep 100", "1", "no ready receipt for demo-app within 1 s");
+    smoke.fails("receipt another-app; exec sleep 100", "1", "there is another-app.");
+    smoke.fails("echo '{}' > \"$RUNE_READY_DIR/demo-app.$$\"; exec sleep 100", "60", "is for process null");
 
     // Nothing is launched from an archive that isn't the one listed.
-    std::fs::write(root.join("dist/SHA256SUMS"), format!("{}  {file}\n", "0".repeat(64))).expect("write");
-    std::fs::remove_file(root.join("pid")).expect("remove");
-    assert_eq!(release_plan(&root, &[&["smoke"][..], &names, &app].concat()).0, Some(2));
-    assert!(!root.join("pid").exists());
+    std::fs::write(smoke.root.join("dist/SHA256SUMS"), format!("{}  {}\n", "0".repeat(64), smoke.file())).expect("write");
+    std::fs::remove_file(smoke.root.join("pid")).expect("remove");
+    assert_eq!(release_plan(&smoke.root, &smoke.args(&["smoke"])).0, Some(2));
+    assert!(!smoke.root.join("pid").exists());
+}
+
+/// A receipt isn't enough: the app has to stay, whether it is launched directly or `xvfb-run` outlives it.
+#[cfg(unix)]
+#[test]
+fn smoke_fails_an_app_that_exits_right_after_its_receipt() {
+    for (name, target) in [("desktop-exits-x", "x86_64-unknown-linux-gnu"), ("desktop-exits-direct", "x86_64-unknown-freebsd")] {
+        let smoke = DesktopSmoke::new(name, target);
+        smoke.fails("receipt demo-app; sleep 0.3; exit 1", "60", "exited right after it was ready");
+        smoke.fails("receipt demo-app; sleep 0.3; exit 0", "60", "exited right after it was ready");
+        smoke.passes("receipt demo-app; exec sleep 100");
+    }
+}
+
+/// The app gets TERM and the time to act on it, and KILL if it doesn't listen.
+#[cfg(unix)]
+#[test]
+fn smoke_lets_the_app_tidy_up_before_it_is_killed() {
+    let smoke = DesktopSmoke::new("desktop-stop", "x86_64-unknown-linux-gnu");
+    let tidied = smoke.root.join("tidied");
+    let body = format!("trap 'sleep 0.3; echo > \"{}\"; exit' TERM\nreceipt demo-app; while :; do sleep 0.1; done", tidied.display());
+    smoke.passes(&body);
+    assert!(tidied.exists());
+    smoke.passes("trap '' TERM; receipt demo-app; while :; do sleep 1; done");
 }
 
 /// An app for macOS: a signed `.app` with its Info.plist in a zip, launched from there. macOS only, as `codesign` is.
@@ -2028,6 +2080,11 @@ fn a_mac_app_is_bundled_signed_and_launched() {
     assert_eq!(plist("CFBundleIdentifier"), "com.example.demo");
     assert_eq!((plist("CFBundleShortVersionString"), plist("LSMinimumSystemVersion")), ("0.4.0".into(), "12.0".into()));
 
+    // A file by the bundle's name has no place beside it.
+    std::fs::write(root.join("Demo.app"), "").expect("write");
+    let own = ["package", "--binary", "README.md", "--version", "0.4.0", "--file", "Demo.app"];
+    assert_eq!(release_plan(&root, &[&own[..], &names, &app].concat()).0, Some(2));
+
     // The receipt has to be the launched process's own.
     let smoke = |body: &str, timeout: &str| {
         std::fs::write(root.join("app"), format!("#!/bin/sh\n{RECEIPT}{body}\n")).expect("write");
@@ -2052,26 +2109,11 @@ fn a_mac_app_is_bundled_signed_and_launched() {
 #[cfg(unix)]
 #[test]
 fn an_interrupted_smoke_stops_the_app() {
-    use std::os::unix::fs::PermissionsExt as _;
-    let root = tool("desktop-interrupt", "0.4.0", "0.3.0");
-    let script = |name: &str, text: &str| {
-        std::fs::write(root.join(name), format!("#!/bin/sh\n{text}")).expect("write");
-        std::fs::set_permissions(root.join(name), std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    };
+    let smoke = DesktopSmoke::new("desktop-interrupt", "x86_64-unknown-linux-gnu");
     // The app stops the smoke test that waits for it, whose PID the stand-in for xvfb-run has as its parent.
-    script("xvfb-run", "shift\nSMOKE=$PPID \"$@\"\n");
-    script("app", &format!("echo $$ > '{}'\nkill -TERM $SMOKE\nexec sleep 100\n", root.join("pid").display()));
-    let names = ["--label", "1", "--target", "x86_64-unknown-linux-gnu", "--prefix", "a", "--app", "A", "--bundle-id", "com.example.a"];
-    assert_eq!(release_plan(&root, &[&["package", "--binary", "app", "--version", "1.0.0"][..], &names].concat()).0, Some(0));
-    write_sums(&root.join("dist"), "a-1-x86_64-unknown-linux-gnu.tar.gz");
-    let path = PathBuf::from(format!("{}:{}", root.display(), std::env::var("PATH").unwrap_or_default()));
-    let (code, _, err) = release_plan_with_path(&root, &[&["smoke"][..], &names].concat(), &path, &[("VK_ICD_FILENAMES", "/none.json")]);
-    assert_eq!(code, Some(2), "{err}");
-    assert!(err.contains("interrupted"), "{err}");
-    let pid = std::fs::read_to_string(root.join("pid")).expect("the app ran");
-    let running = Command::new("ps").args(["-p", pid.trim(), "-o", "stat="]).output().expect("ps");
-    let stat = String::from_utf8_lossy(&running.stdout).trim().to_owned();
-    assert!(stat.is_empty() || stat.starts_with('Z'), "the app still runs ({stat})");
+    smoke.script("bin/xvfb-run", "shift\nSMOKE=$PPID \"$@\"\n");
+    smoke.fails("kill -TERM $SMOKE; exec sleep 100", "60", "interrupted");
+    smoke.fails("kill -HUP $SMOKE; exec sleep 100", "60", "interrupted");
 }
 
 /// `release` opens the release pull request: guard first, then the version, the changelog and the branch, against

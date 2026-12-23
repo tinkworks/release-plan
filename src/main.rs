@@ -1801,6 +1801,7 @@ fn run_tool(command: &mut Command, what: &str) -> anyhow::Result<()> {
 /// `package`, for a command line tool or a desktop app.
 fn run_package(root: &Path, args: &PackageArgs) -> anyhow::Result<ExitCode> {
     let archive = package::Archive { prefix: &args.prefix, label: &args.label, target: &args.target };
+    archive.check()?;
     let Some(app) = args.app.app(&args.prefix)? else {
         return pack(root, &archive, &args.binary, &args.files, &args.out);
     };
@@ -1819,6 +1820,7 @@ fn run_package(root: &Path, args: &PackageArgs) -> anyhow::Result<ExitCode> {
 /// `smoke`, for a command line tool or a desktop app.
 fn run_smoke(root: &Path, args: &SmokeArgs) -> anyhow::Result<ExitCode> {
     let archive = package::Archive { prefix: &args.prefix, label: &args.label, target: &args.target };
+    archive.check()?;
     match (args.app.app(&args.prefix)?, &args.version) {
         (Some(app), _) => smoke_app(root, &args.dist, &archive, &app, &args.work, Duration::from_secs(args.timeout)),
         (None, Some(version)) => smoke(root, &args.dist, &archive, version, &args.work),
@@ -1835,15 +1837,14 @@ fn fresh_dir(path: &Path) -> anyhow::Result<()> {
 }
 
 /// Copies `files` into `stage`, each by its own name, and gives the names sorted, so the archive's order is the same
-/// every time. A name that is `taken`, or there twice, is refused, not overwritten.
-fn stage_files(root: &Path, stage: &Path, files: &[PathBuf], taken: &str) -> anyhow::Result<Vec<String>> {
+/// every time. A name that is in `stage` already, the executable's or another file's, is refused, not overwritten.
+fn stage_files(root: &Path, stage: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<String>> {
     let mut named: Vec<(String, PathBuf)> =
         files.iter().map(|file| (file.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()), file.clone())).collect();
     named.sort();
     for (n, file) in &named {
         ensure!(!n.is_empty(), "{} has no file name to go in the archive by", file.display());
-        ensure!(n != taken, "{} would overwrite {taken} in the archive", file.display());
-        ensure!(!stage.join(n).exists(), "two files are named {n}: {} would overwrite the other in the archive", file.display());
+        ensure!(!stage.join(n).exists(), "{} would overwrite another {n} in the archive", file.display());
         std::fs::copy(root.join(file), stage.join(n)).with_context(|| format!("copy {} into the archive", file.display()))?;
     }
     Ok(named.into_iter().map(|(n, _)| n).collect())
@@ -1859,7 +1860,7 @@ fn pack(root: &Path, archive: &package::Archive, binary: &Path, files: &[PathBuf
     std::fs::create_dir_all(&stage).with_context(|| format!("create {}", stage.display()))?;
     let executable = package::executable(archive.prefix, archive.target);
     std::fs::copy(root.join(binary), stage.join(&executable)).with_context(|| format!("copy {} into the archive", binary.display()))?;
-    let named = stage_files(root, &stage, files, &executable)?;
+    let named = stage_files(root, &stage, files)?;
     // The entries are listed, sorted, rather than the directory handed over whole: a directory's order is the
     // filesystem's, and the archive's order should be the same on every machine.
     let mut entries: Vec<String> = std::iter::once(executable).chain(named).map(|f| format!("{name}/{f}")).collect();
@@ -1900,7 +1901,7 @@ fn pack_app(
     std::fs::copy(root.join(binary), &executable).with_context(|| format!("copy {} into the app", binary.display()))?;
     let info = stage.join(app.bundle()).join("Contents/Info.plist");
     std::fs::write(&info, plist).with_context(|| format!("write {}", info.display()))?;
-    stage_files(root, &stage, files, &app.bundle())?;
+    stage_files(root, &stage, files)?;
     // Ad hoc: enough to run on Apple silicon, not a Developer ID and not notarized.
     run_tool(Command::new("codesign").args(["--force", "--sign", "-"]).arg(stage.join(app.bundle())), "codesign")?;
     let dest = out_dir.join(archive.app_file());
@@ -1981,14 +1982,15 @@ fn smoke_app(
             let mut xvfb = Command::new("xvfb-run");
             xvfb.arg("-a").arg(exe);
             if std::env::var_os("VK_ICD_FILENAMES").is_none_or(|v| v.is_empty()) {
-                xvfb.env("VK_ICD_FILENAMES", lavapipe(Path::new("/usr/share/vulkan/icd.d"))?);
+                xvfb.env("VK_ICD_FILENAMES", lavapipe(Path::new("/usr/share/vulkan/icd.d"), archive.target)?);
             }
             (xvfb, executable)
         } else {
             (Command::new(exe), executable)
         }
     };
-    std::fs::create_dir_all(&ready_dir).with_context(|| format!("create {}", ready_dir.display()))?;
+    // Not there yet: an archive can't bring a receipt of its own.
+    std::fs::create_dir(&ready_dir).with_context(|| format!("create {}", ready_dir.display()))?;
     let log = work.join("app.log");
     let output = std::fs::File::create(&log).with_context(|| format!("create {}", log.display()))?;
     command.env("RUNE_READY_DIR", &ready_dir).stdin(std::process::Stdio::null());
@@ -2014,6 +2016,9 @@ fn wait_ready(mut command: Command, ready_dir: &Path, id: &str, direct: bool, ti
     signal_hook::flag::register(signal_hook::consts::SIGINT, interrupted.clone())
         .and(signal_hook::flag::register(signal_hook::consts::SIGTERM, interrupted.clone()))
         .context("can't watch for an interrupt")?;
+    // A closed terminal.
+    #[cfg(unix)]
+    signal_hook::flag::register(signal_hook::consts::SIGHUP, interrupted.clone()).context("can't watch for a hangup")?;
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let what = command.get_program().to_string_lossy().into_owned();
@@ -2029,7 +2034,8 @@ fn wait_ready(mut command: Command, ready_dir: &Path, id: &str, direct: bool, ti
             let entry = entry.with_context(|| format!("read {}", ready_dir.display()))?;
             let name = entry.file_name().to_string_lossy().into_owned();
             if desktop::is_receipt(&name, id, direct.then(|| app.0.id())) {
-                return Ok(desktop::ready(&name, id, &read(&entry.path())?)?);
+                let ready = desktop::ready(&name, id, &read(&entry.path())?)?;
+                return stays(&mut app, &ready, &interrupted).map(|()| ready);
             }
             others.push(name);
         }
@@ -2040,6 +2046,31 @@ fn wait_ready(mut command: Command, ready_dir: &Path, id: &str, direct: bool, ti
         }
         poll();
     }
+}
+
+/// Fails unless the app still runs a second after its receipt: one that crashes on its first frame, or hands over to a
+/// copy that already runs, writes a receipt too.
+fn stays(app: &mut Launched, ready: &desktop::Ready, interrupted: &std::sync::atomic::AtomicBool) -> anyhow::Result<()> {
+    let seen = Instant::now();
+    while seen.elapsed() < Duration::from_secs(1) {
+        poll();
+        if let Some(status) = app.0.try_wait().context("wait for the app")? {
+            bail!("the app exited right after it was ready, with {status}");
+        }
+        ensure!(!interrupted.load(std::sync::atomic::Ordering::Relaxed), "interrupted");
+    }
+    // `xvfb-run` can outlive the app it started, so ask about the process in the receipt too.
+    #[cfg(unix)]
+    ensure!(sends("0", &ready.pid.to_string()), "the app, process {}, exited right after it was ready", ready.pid);
+    Ok(())
+}
+
+/// Sends `signal` to a process, or to a group when `to` starts with `-`; whether there was one to send it to. By the
+/// shell's own `kill`: always there, and `--` before a group is understood by it on Linux and macOS.
+#[cfg(unix)]
+fn sends(signal: &str, to: &str) -> bool {
+    let kill = ["-c", "kill -s \"$1\" -- \"$2\" 2>/dev/null", "sh", signal, to];
+    Command::new("sh").args(kill).status().is_ok_and(|status| status.success())
 }
 
 /// Between two looks at what another process does.
@@ -2055,23 +2086,21 @@ impl Launched {
     /// Sends `signal` to the whole group, whose number no stranger gets while a process is in it. Once the last one is
     /// gone the number is free again, but this runs within moments of that, and numbers are given out in turn.
     #[cfg(unix)]
-    fn signal(&mut self, signal: &str) {
-        let group = format!("-{}", self.0.id());
-        // The shell's own `kill`: always there, and `--` before a group is understood by it on Linux and macOS.
-        // It fails when nobody is left in the group, which is what is wanted.
-        let _ = Command::new("sh").args(["-c", "kill -s \"$1\" -- \"$2\" 2>/dev/null", "sh", signal, &group]).status();
+    fn signal(&mut self, signal: &str) -> bool {
+        sends(signal, &format!("-{}", self.0.id()))
     }
 
     #[cfg(windows)]
-    fn signal(&mut self, _: &str) {
-        let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &self.0.id().to_string()]).output();
+    fn signal(&mut self, signal: &str) -> bool {
+        // No groups there: the process and its children are stopped at once, and nobody is left to ask about.
+        signal != "0" && Command::new("taskkill").args(["/T", "/F", "/PID", &self.0.id().to_string()]).output().is_ok()
     }
 
-    /// Whether it exited within five seconds.
-    fn exits(&mut self) -> bool {
+    /// Whether it exited within five seconds, and with `all` its whole group.
+    fn exits(&mut self, all: bool) -> bool {
         let asked = Instant::now();
         while asked.elapsed() < Duration::from_secs(5) {
-            if matches!(self.0.try_wait(), Ok(Some(_))) {
+            if matches!(self.0.try_wait(), Ok(Some(_))) && !(all && self.signal("0")) {
                 return true;
             }
             poll();
@@ -2083,29 +2112,25 @@ impl Launched {
 impl Drop for Launched {
     fn drop(&mut self) {
         self.signal("TERM");
-        self.exits();
-        // Who is left: a process that didn't listen, or a child that outlived the first.
+        // `xvfb-run` ends at once, and the app may still be tidying up.
+        self.exits(true);
+        // Who is left didn't listen.
         self.signal("KILL");
         let _ = self.0.kill();
-        if !self.exits() {
+        if !self.exits(false) {
             eprintln!("warning: process {} didn't stop", self.0.id());
         }
     }
 }
 
 /// Mesa's Vulkan driver without a GPU, from the directory where drivers are listed.
-fn lavapipe(dir: &Path) -> anyhow::Result<PathBuf> {
-    let missing =
-        || format!("no lavapipe driver (lvp_icd*.json) in {}: install mesa-vulkan-drivers, or set VK_ICD_FILENAMES", dir.display());
-    let mut found = Vec::new();
+fn lavapipe(dir: &Path, target: &str) -> anyhow::Result<PathBuf> {
+    let missing = || format!("no lavapipe driver for {target} in {}: install mesa-vulkan-drivers, or set VK_ICD_FILENAMES", dir.display());
+    let mut names = Vec::new();
     for entry in std::fs::read_dir(dir).with_context(missing)? {
-        let path = entry.with_context(missing)?.path();
-        let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        if name.starts_with("lvp_icd") && path.extension().is_some_and(|e| e == "json") {
-            found.push(path);
-        }
+        names.push(entry.with_context(missing)?.file_name().to_string_lossy().into_owned());
     }
-    found.into_iter().min().with_context(missing)
+    desktop::lavapipe(&names, target).map(|name| dir.join(name)).with_context(missing)
 }
 
 /// The end of the app's output, for the log of a run that failed.
