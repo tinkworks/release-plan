@@ -707,7 +707,9 @@ fn release_event(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
     print!("{decision}");
     // Only the root's version was decided. Say which members have their own, on stderr, so that the exit code and what
     // a workflow reads stay as they were.
-    match members::own_versions(&text, &version, |path| read_if_there(&root.join(path)), |dir| directories(&root.join(dir))) {
+    let mut listed = 0;
+    let dirs = |dir: &str| directories(&root.join(dir), &mut listed);
+    match members::own_versions(&text, &version, |path| read_if_there(&root.join(path)), dirs) {
         Ok(found) => {
             if let Some(note) = members::note(&version, &found) {
                 eprintln!("note: {note}");
@@ -721,12 +723,18 @@ fn release_event(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// The names of the directories in `dir`, symbolic links to one too.
-fn directories(dir: &Path) -> anyhow::Result<Vec<String>> {
+/// The most directory entries to list for the members, files too: links can give one full directory thousands of paths.
+const MAX_LISTED: usize = 1_000_000;
+
+/// The names of the directories in `dir`, symbolic links to one too. `listed` counts the entries of every call.
+fn directories(dir: &Path, listed: &mut usize) -> anyhow::Result<Vec<String>> {
     let mut names = Vec::new();
     for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
         let entry = entry.with_context(|| format!("read {}", dir.display()))?;
-        if entry.path().is_dir()
+        *listed += 1;
+        anyhow::ensure!(*listed <= MAX_LISTED, "the directories the globs in workspace.members list have more than {MAX_LISTED} entries");
+        let kind = entry.file_type().with_context(|| format!("read {}", entry.path().display()))?;
+        if (kind.is_dir() || kind.is_symlink() && entry.path().is_dir())
             && let Ok(name) = entry.file_name().into_string()
         {
             names.push(name);

@@ -2640,6 +2640,12 @@ fn regression_110_members_with_their_own_versions_are_named_not_judged() {
         err.starts_with("note: can't tell which workspace members have versions of their own: crates/gix/Cargo.toml: version `0.91`"),
         "{err}"
     );
+    // One line each, whatever a member holds: a workflow reads a line that starts with `::` as a command.
+    for text in ["[package]\nname = \"a\\n::error::b\"\nversion = '0.91.0'\n", "::error::b"] {
+        write("crates/gix/Cargo.toml", text);
+        let (code, out, err) = release_plan_err(&root, &["push", "--before", "HEAD~2"]);
+        assert_eq!((code, out.as_str(), err.lines().count()), (Some(0), decided, 1), "{err}");
+    }
     // No note when the decision fails: the error is what a workflow shows.
     let (code, out, err) = release_plan_err(&root, &["tag", "v9.9.9"]);
     assert_eq!((code, out.as_str(), err.as_str()), (Some(2), "", "release-plan: tag v9.9.9 doesn't match the version, 1.1.0\n"));
@@ -2656,4 +2662,22 @@ fn regression_110_an_empty_changelog_section_is_not_a_missing_one() {
     std::fs::write(root.join("CHANGELOG.md"), "## 1.0.0\n- First.\n").expect("write");
     let missing = "release-plan: CHANGELOG.md has no entry for 1.1.0\n";
     assert_eq!(release_plan_err(&root, &tag), (Some(2), String::new(), missing.into()));
+}
+
+/// #110: `*/*/...` through two links to `.` doubles the paths with each star. The run ends, and the decision stands.
+#[cfg(unix)]
+#[test]
+fn regression_110_globs_through_links_end() {
+    let root = repo("member-links");
+    // 20 stars, not more, so that a run without the limit ends too.
+    let members = ["*"; 20].join("/");
+    let manifest = format!("[workspace]\nmembers = ['{members}']\n[workspace.package]\nversion = '1.1.0'\n");
+    std::fs::write(root.join("Cargo.toml"), manifest).expect("write");
+    for link in ["l1", "l2"] {
+        std::os::unix::fs::symlink(".", root.join(link)).expect("symlink");
+    }
+    let (code, out, err) = release_plan_err(&root, &["push", "--before", "HEAD^"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.starts_with("mode=release\n"), "{out}");
+    assert_eq!(err, "note: can't tell which workspace members have versions of their own: more than 10000 members\n");
 }

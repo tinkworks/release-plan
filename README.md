@@ -45,7 +45,8 @@ note: only the root's version, 0.62.0, was judged; 2 workspace members have vers
 The members are found as Cargo finds them: the root package, `[workspace] members` and its globs (`*`, `?`, `[a-z]`,
 `[!a]` in one part of a path), and the path dependencies inside the workspace, less what an `exclude` path covers and
 no `members` entry names outright. A member without a version can't be published and isn't named. When the members
-can't be read (a manifest that can't be parsed, a `**` glob), the note says so instead, and the decision still stands.
+can't be read (a manifest that can't be parsed, a named member without one, a `**` glob, more than 10,000 members), the
+note says so instead, and the decision still stands.
 
 | Event | `release` | `dry-run` | `skip` |
 | --- | --- | --- | --- |

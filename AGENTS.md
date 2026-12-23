@@ -11,7 +11,8 @@ Decides what a push, tag or pull request would release, before anything builds.
   a change to shipped code needs a fragment. No files.
 - `src/manifest.rs`: versions in `Cargo.toml`.
 - `src/members.rs`: the workspace members with versions of their own, found as Cargo finds members, to name them:
-  only the root's version is judged. No files; `main.rs` reads them.
+  only the root's version is judged. No files; `main.rs` reads them. The one exception to "work grows with the change"
+  below: it reads every member's manifest, up to the limits at its top.
 - `src/advance.rs`: the branch kept at the newest green commit, fast-forward only (never backwards, never
   rewriting). No git.
 - `src/license.rs`: the SPDX license from the manifest, and its Homebrew line. No files.

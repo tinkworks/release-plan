@@ -7,7 +7,7 @@
 //! globs (`*`, `?`, `[a-z]`, `[!a]` in a part of the path) included, and the path dependencies inside the workspace
 //! of every member, less those under an `exclude` path that no `members` entry names outright.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use semver::Version;
 use toml::{Table, Value};
@@ -15,7 +15,13 @@ use toml::{Table, Value};
 use crate::{Error, manifest};
 
 /// Far above real workspaces: gitoxide's has 75 (`cargo metadata --no-deps` at its commit df27410ad, 2026-12-22).
+/// Also the most paths the globs may pass through on their way: with two links to `.`, each `*` doubles them.
 const MAX_MEMBERS: usize = 10_000;
+/// The most directory names the globs may be compared with, for many globs that match little.
+const MAX_NAMES: usize = 100_000;
+/// The most manifest text to read, in bytes: links can give one long manifest thousands of paths. All of gitoxide's
+/// manifests together are 0.2 MB (same commit).
+const MAX_TEXT: usize = 16 << 20;
 /// Far above real paths, and soon reached by a path dependency through a link back up (`a/a` to `a`), which would
 /// make longer paths without end.
 const MAX_DEPTH: usize = 64;
@@ -43,7 +49,9 @@ pub struct Member {
 /// # Errors
 ///
 /// A manifest that can't be read or has a version that isn't one, a `members` or `exclude` that isn't a list of
-/// paths, a glob with `**`, or what `read` or `dirs` return.
+/// paths, a glob with `**`, a missing manifest of a member that a `members` entry without a glob or a path dependency
+/// names, a workspace past the limits (10,000 members or paths its globs pass through, 100,000 directory names they are
+/// compared with, 64 parts in a path, 16 MiB of manifests), or what `read` or `dirs` return.
 pub fn own_versions<E: From<Error>>(
     root: &str,
     version: &Version,
@@ -60,49 +68,51 @@ pub fn own_versions<E: From<Error>>(
             .collect()
     };
     let (members, exclude) = (paths("members")?, paths("exclude")?);
-    let exclude: Vec<Vec<String>> = exclude.iter().map(|p| normal(p, &[])).collect();
+    let exclude: BTreeSet<Vec<String>> = exclude.iter().map(|p| normal(p, &[])).collect();
     // An entry without a glob is named outright, and `exclude` doesn't take what is under it.
-    let named: Vec<Vec<String>> = members.iter().filter(|m| !m.contains(['*', '?', '['])).map(|m| normal(m, &[])).collect();
-    let excluded = |dir: &[String]| exclude.iter().any(|e| dir.starts_with(e)) && !named.iter().any(|m| dir.starts_with(m));
+    let named: BTreeSet<Vec<String>> = members.iter().filter(|m| !is_glob(m)).map(|m| normal(m, &[])).collect();
+    // Looks up each directory above `dir`, so that the time doesn't grow with the number of entries times that of paths.
+    let under = |entries: &BTreeSet<Vec<String>>, dir: &[String]| (0..=dir.len().min(MAX_DEPTH)).any(|n| entries.contains(&dir[..n]));
+    let excluded = |dir: &[String]| under(&exclude, dir) && !under(&named, dir);
 
-    let mut queue: VecDeque<Vec<String>> = VecDeque::new();
+    let mut queue = Queue::default();
     if table.get("package").is_some() {
-        queue.push_back(Vec::new());
+        queue.push(Vec::new(), true)?;
     }
+    let mut globs = Globs::default();
     for pattern in &members {
-        for dir in expand(pattern, &mut dirs)? {
+        for dir in globs.expand(pattern, &mut dirs)? {
             if !excluded(&dir) {
-                queue.push_back(dir);
+                queue.push(dir, !is_glob(pattern))?;
             }
         }
     }
-    let mut seen = BTreeSet::new();
     let mut found = Vec::new();
-    while let Some(dir) = queue.pop_front() {
-        if !seen.insert(dir.clone()) {
-            continue;
-        }
-        if seen.len() > MAX_MEMBERS {
-            return Err(Error(format!("more than {MAX_MEMBERS} members")).into());
-        }
+    let mut missing = Vec::new();
+    let mut read_so_far = 0_usize;
+    while let Some(dir) = queue.next.pop_front() {
         if dir.len() > MAX_DEPTH {
-            return Err(Error(format!("a member's path has more than {MAX_DEPTH} parts: {}/...", dir[..3].join("/"))).into());
+            return Err(too_deep(&dir).into());
         }
         let path = if dir.is_empty() { ".".to_owned() } else { dir.join("/") };
         let text = if dir.is_empty() {
             root.to_owned()
+        } else if let Some(text) = read(&format!("{path}/Cargo.toml"))? {
+            text
         } else {
-            match read(&format!("{path}/Cargo.toml"))? {
-                Some(text) => text,
-                None => continue,
-            }
+            missing.push(dir);
+            continue;
         };
+        read_so_far = read_so_far.saturating_add(text.len());
+        if read_so_far > MAX_TEXT {
+            return Err(Error(format!("the members' manifests are more than {} MiB", MAX_TEXT >> 20)).into());
+        }
         let member = manifest::parse(&text).map_err(|e| Error(format!("{path}/Cargo.toml: {e}")))?;
         for dep in path_dependencies(&member, workspace) {
             // From the member's directory, or the root's for one it takes from `[workspace.dependencies]`.
             let dep = normal(&dep.path, if dep.inherited { &[] } else { &dir });
             if dep.first().is_none_or(|first| first != "..") && !excluded(&dep) {
-                queue.push_back(dep);
+                queue.push(dep, true)?;
             }
         }
         if let Some((name, own)) = own_version(&member).map_err(|e| Error(format!("{path}/Cargo.toml: {e}")))?
@@ -110,6 +120,10 @@ pub fn own_versions<E: From<Error>>(
         {
             found.push(Member { path, name, version: own, publish: publishes(&member) });
         }
+    }
+    // Cargo refuses such a workspace. A directory that only a glob found may be anything.
+    if let Some(dir) = missing.iter().find(|dir| queue.seen.get(*dir) == Some(&true)) {
+        return Err(Error(format!("{}/Cargo.toml: not found, but a `members` entry or a path dependency names it", dir.join("/"))).into());
     }
     found.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(found)
@@ -173,32 +187,95 @@ fn path_dependencies(member: &Table, workspace: &Value) -> Vec<PathDependency> {
     found
 }
 
-/// The directories a `members` entry names, each as its parts from the workspace root.
-fn expand<E: From<Error>>(pattern: &str, dirs: &mut impl FnMut(&str) -> Result<Vec<String>, E>) -> Result<Vec<Vec<String>>, E> {
-    let parts = normal(pattern, &[]);
-    if parts.iter().any(|p| p.contains("**")) {
-        return Err(Error(format!("workspace.members `{pattern}`: a `**` glob isn't read")).into());
-    }
-    let mut found = vec![Vec::new()];
-    for part in &parts {
-        if !part.contains(['*', '?', '[']) {
-            for dir in &mut found {
-                dir.push(part.clone());
-            }
-            continue;
+/// The members still to read, each once.
+#[derive(Default)]
+struct Queue {
+    next: VecDeque<Vec<String>>,
+    /// Every member queued so far, and whether something names it outright rather than only a glob.
+    seen: BTreeMap<Vec<String>, bool>,
+}
+
+impl Queue {
+    fn push(&mut self, dir: Vec<String>, named: bool) -> Result<(), Error> {
+        if let Some(already) = self.seen.get_mut(&dir) {
+            *already |= named;
+            return Ok(());
         }
-        let mut next = Vec::new();
-        for dir in found {
-            let at = if dir.is_empty() { ".".to_owned() } else { dir.join("/") };
-            let mut names = dirs(&at)?;
-            names.sort();
-            for name in names.into_iter().filter(|name| matches(part, name)) {
-                next.push([dir.as_slice(), &[name]].concat());
-            }
+        if self.seen.len() >= MAX_MEMBERS {
+            return Err(too_many());
         }
-        found = next;
+        self.seen.insert(dir.clone(), named);
+        self.next.push_back(dir);
+        Ok(())
     }
-    Ok(found)
+}
+
+fn too_many() -> Error {
+    Error(format!("more than {MAX_MEMBERS} members"))
+}
+
+fn too_deep(dir: &[String]) -> Error {
+    Error(format!("a member's path has more than {MAX_DEPTH} parts: {}/...", dir[..3].join("/")))
+}
+
+fn is_glob(path: &str) -> bool {
+    path.contains(['*', '?', '['])
+}
+
+/// What the globs of all `members` entries have cost so far.
+#[derive(Default)]
+struct Globs {
+    /// Paths they passed through or ended at.
+    paths: usize,
+    /// Directory names they were compared with.
+    names: usize,
+}
+
+impl Globs {
+    /// The directories a `members` entry names, each as its parts from the workspace root. Stops at the limits while it
+    /// expands: the paths can double with each part.
+    fn expand<E: From<Error>>(
+        &mut self,
+        pattern: &str,
+        dirs: &mut impl FnMut(&str) -> Result<Vec<String>, E>,
+    ) -> Result<Vec<Vec<String>>, E> {
+        let parts = normal(pattern, &[]);
+        if parts.len() > MAX_DEPTH {
+            return Err(too_deep(&parts).into());
+        }
+        if parts.iter().any(|p| p.contains("**")) {
+            return Err(Error(format!("workspace.members `{pattern}`: a `**` glob isn't read")).into());
+        }
+        let mut found = vec![Vec::new()];
+        for part in &parts {
+            if !is_glob(part) {
+                for dir in &mut found {
+                    dir.push(part.clone());
+                }
+                continue;
+            }
+            let glob = tokens(part);
+            let mut next = Vec::new();
+            for dir in found {
+                let at = if dir.is_empty() { ".".to_owned() } else { dir.join("/") };
+                let mut names = dirs(&at)?;
+                self.names = self.names.saturating_add(names.len());
+                if self.names > MAX_NAMES {
+                    return Err(Error(format!("the globs in workspace.members look at more than {MAX_NAMES} directories")).into());
+                }
+                names.sort();
+                for name in names.into_iter().filter(|name| matches(&glob, name)) {
+                    if self.paths >= MAX_MEMBERS {
+                        return Err(too_many().into());
+                    }
+                    self.paths += 1;
+                    next.push([dir.as_slice(), &[name]].concat());
+                }
+            }
+            found = next;
+        }
+        Ok(found)
+    }
 }
 
 /// `path`'s parts below `from`, without `.` and with each `..` taking the part before it away. A `..` that goes above
@@ -225,10 +302,9 @@ enum Token {
     Class { negated: bool, ranges: Vec<(char, char)> },
 }
 
-/// Whether `name` matches the glob `pattern`, both one part of a path: `*` any run of characters, `?` any one,
+/// Whether `name` matches the glob whose `tokens` these are, both one part of a path: `*` any run of characters, `?` any one,
 /// `[a-z]` one in the class and `[!a-z]` one outside it. A `[` with no `]` after it is itself.
-fn matches(pattern: &str, name: &str) -> bool {
-    let tokens = tokens(pattern);
+fn matches(tokens: &[Token], name: &str) -> bool {
     let name: Vec<char> = name.chars().collect();
     let one = |token: &Token, c: char| match token {
         Token::Char(want) => *want == c,
@@ -299,8 +375,6 @@ fn class(chars: &[char]) -> Option<(Token, usize)> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
 
     /// A tree of manifests by path, and the directories in it.
@@ -433,6 +507,52 @@ mod tests {
         assert_eq!(err, "a member's path has more than 64 parts: a/a/a/...");
     }
 
+    /// The error for `members`, when every directory holds the directories `names` and every manifest is `manifest`.
+    fn everywhere(members: &[String], names: &[String], manifest: Option<&str>) -> String {
+        let root = format!("[workspace]\nmembers = {members:?}\n");
+        let read = |_: &str| -> Result<Option<String>, Error> { Ok(manifest.map(str::to_owned)) };
+        let dirs = |_: &str| -> Result<Vec<String>, Error> { Ok(names.to_vec()) };
+        own_versions(&root, &Version::new(1, 0, 0), read, dirs).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn globs_through_links_back_up_stop_at_the_limit() {
+        // Two links to `.` double the paths with each star: 2^20 here.
+        let links = ["l1".to_owned(), "l2".to_owned()];
+        assert_eq!(everywhere(&[["*"; 20].join("/")], &links, None), "more than 10000 members");
+        // What the globs pass through counts too: nothing is at the end of this one.
+        assert_eq!(everywhere(&[format!("{}/x*", ["l*"; 20].join("/"))], &links, None), "more than 10000 members");
+        assert_eq!(everywhere(&[["*"; 65].join("/")], &links, None), "a member's path has more than 64 parts: */*/*/...");
+    }
+
+    #[test]
+    fn the_limits_are_on_all_globs_together() {
+        let names: Vec<String> = (0..100).map(|i| format!("d{i}")).collect();
+        assert_eq!(everywhere(&vec!["*".to_owned(); 200], &names, None), "more than 10000 members");
+        assert_eq!(
+            everywhere(&vec!["x*".to_owned(); 1001], &names, None),
+            "the globs in workspace.members look at more than 100000 directories"
+        );
+    }
+
+    #[test]
+    fn a_long_manifest_at_many_paths_stops_at_the_limit() {
+        let names: Vec<String> = (0..40).map(|i| format!("d{i}")).collect();
+        let manifest = format!("[package]\nname = 'a'\n# {}\n", "x".repeat(1 << 19));
+        assert_eq!(everywhere(&["*".to_owned()], &names, Some(&manifest)), "the members' manifests are more than 16 MiB");
+    }
+
+    #[test]
+    fn a_member_named_outright_needs_a_manifest() {
+        let missing = |path: &str| format!("{path}/Cargo.toml: not found, but a `members` entry or a path dependency names it");
+        assert_eq!(find("[workspace]\nmembers = ['gone']\n", &[]).unwrap_err().to_string(), missing("gone"));
+        // Also when a glob found the directory first.
+        let a = package("a", "version = '1.0.0'\n[dependencies]\nb = { path = '../b' }");
+        let files = [("c/a/Cargo.toml", a.as_str()), ("c/b/README.md", "no manifest")];
+        assert_eq!(find("[workspace]\nmembers = ['c/*']\n", &files).unwrap_err().to_string(), missing("c/b"));
+        assert_eq!(find("[workspace]\nmembers = ['c/*']\nexclude = ['c/b']\n", &files).unwrap(), ["c/a a 1.0.0"]);
+    }
+
     #[test]
     fn a_glob_matches_one_part_as_cargos_does() {
         for (pattern, name) in [
@@ -445,12 +565,12 @@ mod tests {
             ("[]]", "]"),
             ("a[", "a["),
         ] {
-            assert!(matches(pattern, name), "{pattern} {name}");
+            assert!(matches(&tokens(pattern), name), "{pattern} {name}");
         }
         for (pattern, name) in [("gix-*", "gix"), ("?", "ab"), ("[a-c]x", "dx"), ("[!a]x", "ax"), ("*x", "xa"), ("a*b*c", "abcb")] {
-            assert!(!matches(pattern, name), "{pattern} {name}");
+            assert!(!matches(&tokens(pattern), name), "{pattern} {name}");
         }
-        assert!(!matches(&"*a".repeat(50), &"a".repeat(49)), "many `*` take time in proportion, not more");
+        assert!(!matches(&tokens(&"*a".repeat(50)), &"a".repeat(49)), "many `*` take time in proportion, not more");
     }
 
     #[test]
