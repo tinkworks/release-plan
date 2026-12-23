@@ -55,6 +55,8 @@ pub mod brew;
 pub mod bump;
 mod changelog;
 mod decide;
+#[cfg(feature = "cli")]
+pub mod desktop;
 pub mod fragments;
 #[cfg(feature = "cli")]
 pub mod gather;

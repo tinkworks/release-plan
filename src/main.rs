@@ -3,14 +3,15 @@
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
 use clap::{Parser, Subcommand};
 use semver::Version;
 
 use release_plan::{
-    Changelog, Event, Policy, TagFormat, advance, apicommit, binstall, brew, bump, decide_with, fragments, gather, init, license, lock,
-    manifest, members, notes, package, pick, preflight, publish, release, scope,
+    Changelog, Event, Policy, TagFormat, advance, apicommit, binstall, brew, bump, decide_with, desktop, fragments, gather, init, license,
+    lock, manifest, members, notes, package, pick, preflight, publish, release, scope,
 };
 
 #[derive(Parser)]
@@ -68,6 +69,86 @@ struct BrewArgs {
     /// Write the formula here instead of stdout.
     #[arg(long, value_name = "PATH")]
     out: Option<PathBuf>,
+}
+
+/// `package`'s flags.
+#[derive(clap::Args)]
+struct PackageArgs {
+    /// The release's version, or a dev label.
+    #[arg(long)]
+    label: String,
+    /// The target triple.
+    #[arg(long)]
+    target: String,
+    /// The built executable to put in it.
+    #[arg(long, value_name = "PATH")]
+    binary: PathBuf,
+    /// A file to put beside it, by its own name. Repeatable.
+    #[arg(long = "file", value_name = "PATH")]
+    files: Vec<PathBuf>,
+    /// Where the archive goes.
+    #[arg(long, default_value = "dist")]
+    out: PathBuf,
+    /// The executable's name and the archive's first field.
+    #[arg(long, default_value = "release-plan")]
+    prefix: String,
+    #[command(flatten)]
+    app: AppArgs,
+    /// With `--app`: the version in the bundle's Info.plist, as X.Y.Z without what follows (macOS takes no more).
+    #[arg(long, value_name = "VERSION", requires = "app")]
+    version: Option<Version>,
+    /// With `--app`: the oldest macOS it runs on; `$MACOSX_DEPLOYMENT_TARGET` when unset, else 11.0.
+    #[arg(long, value_name = "X.Y", requires = "app")]
+    min_macos: Option<String>,
+}
+
+/// `smoke`'s flags.
+#[derive(clap::Args)]
+struct SmokeArgs {
+    /// The directory holding the archive and SHA256SUMS.
+    #[arg(long, default_value = "dist")]
+    dist: PathBuf,
+    /// The archive's label.
+    #[arg(long)]
+    label: String,
+    /// The version its `--version` must print.
+    #[arg(long, value_name = "VERSION", required_unless_present = "app", conflicts_with = "app")]
+    version: Option<String>,
+    /// The target triple.
+    #[arg(long)]
+    target: String,
+    /// The executable's name and the archive's first field.
+    #[arg(long, default_value = "release-plan")]
+    prefix: String,
+    /// Where it unpacks; removed first.
+    #[arg(long, default_value = "target/smoke")]
+    work: PathBuf,
+    #[command(flatten)]
+    app: AppArgs,
+    /// With `--app`: how many seconds it has to get ready.
+    #[arg(long, value_name = "SECONDS", default_value_t = 60, requires = "app")]
+    timeout: u64,
+}
+
+/// The flags that make `package` and `smoke` about a desktop app.
+#[derive(clap::Args)]
+struct AppArgs {
+    /// A desktop app by this name: `<name>.app` for an Apple target.
+    #[arg(long, value_name = "NAME", requires = "bundle_id")]
+    app: Option<String>,
+    /// The app's bundle identifier on macOS, `com.example.app`.
+    #[arg(long, value_name = "ID", requires = "app")]
+    bundle_id: Option<String>,
+}
+
+impl AppArgs {
+    /// The app, its names checked; `None` for a command line tool.
+    fn app<'a>(&'a self, executable: &'a str) -> anyhow::Result<Option<desktop::App<'a>>> {
+        match (&self.app, &self.bundle_id) {
+            (Some(name), Some(bundle_id)) => Ok(Some(desktop::App::new(name, bundle_id, executable)?)),
+            _ => Ok(None),
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -325,48 +406,12 @@ enum Cmd {
         targets: Vec<String>,
     },
     /// Stage a release archive and make it: `<prefix>-<label>-<target>` with the executable and files, tar.gz or
-    /// zip on Windows. Files go in sorted by name, so the archive's order is the same every time.
-    Package {
-        /// The release's version, or a dev label.
-        #[arg(long)]
-        label: String,
-        /// The target triple.
-        #[arg(long)]
-        target: String,
-        /// The built executable to put in it.
-        #[arg(long, value_name = "PATH")]
-        binary: PathBuf,
-        /// A file to put beside it, by its own name. Repeatable.
-        #[arg(long = "file", value_name = "PATH")]
-        files: Vec<PathBuf>,
-        /// Where the archive goes.
-        #[arg(long, default_value = "dist")]
-        out: PathBuf,
-        /// The executable's name and the archive's first field.
-        #[arg(long, default_value = "release-plan")]
-        prefix: String,
-    },
-    /// Verify one release archive against SHA256SUMS, unpack it and run its `--version`, as a user would.
-    Smoke {
-        /// The directory holding the archive and SHA256SUMS.
-        #[arg(long, default_value = "dist")]
-        dist: PathBuf,
-        /// The archive's label.
-        #[arg(long)]
-        label: String,
-        /// The version its `--version` must print.
-        #[arg(long, value_name = "VERSION")]
-        version: String,
-        /// The target triple.
-        #[arg(long)]
-        target: String,
-        /// The executable's name and the archive's first field.
-        #[arg(long, default_value = "release-plan")]
-        prefix: String,
-        /// Where it unpacks; removed first.
-        #[arg(long, default_value = "target/smoke")]
-        work: PathBuf,
-    },
+    /// zip on Windows. Files go in sorted by name, so the archive's order is the same every time. With `--app` it is a
+    /// desktop app: for an Apple target a signed `.app` in a zip, elsewhere the same archive as without.
+    Package(PackageArgs),
+    /// Verify one release archive against SHA256SUMS, unpack it and run its `--version`, as a user would. With `--app`,
+    /// launch the desktop app instead, wait until Rune says it is ready, and stop it.
+    Smoke(SmokeArgs),
     /// Release notes: the changelog section, the commits since the previous tag, and the install text given.
     Notes {
         /// The release tag, `v1.2.3`. It must be in `--tag-format`, and the previous tag is the nearest one in it.
@@ -627,8 +672,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Notes { tag, rev, install, changelog, tag_format } => {
             render_notes(root, &tag, rev.as_deref(), install.as_deref(), changelog.as_deref(), &tag_format.format)
         }
-        Cmd::Package { label, target, binary, files, out, prefix } => pack(root, &label, &target, &binary, &files, &out, &prefix),
-        Cmd::Smoke { dist, label, version, target, prefix, work } => smoke(root, &dist, &label, &version, &target, &prefix, &work),
+        Cmd::Package(args) => run_package(root, &args),
+        Cmd::Smoke(args) => run_smoke(root, &args),
         command => release_event(root, command),
     }
 }
@@ -688,8 +733,8 @@ fn release_event(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
         | Cmd::Preflight { .. }
         | Cmd::Binstall { .. }
         | Cmd::Notes { .. }
-        | Cmd::Package { .. }
-        | Cmd::Smoke { .. }
+        | Cmd::Package(_)
+        | Cmd::Smoke(_)
         | Cmd::Init { .. }
         | Cmd::Release { .. } => {
             unreachable!("`run` decides these")
@@ -1753,36 +1798,74 @@ fn run_tool(command: &mut Command, what: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `package`: the staged archive and the archive tool.
-fn pack(root: &Path, label: &str, target: &str, binary: &Path, files: &[PathBuf], out: &Path, prefix: &str) -> anyhow::Result<ExitCode> {
-    let archive = package::Archive { prefix, label, target };
-    let name = archive.name();
-    let out_dir = root.join(out);
-    std::fs::create_dir_all(&out_dir).with_context(|| format!("create {}", out_dir.display()))?;
-    let stage_root = out_dir.join("stage");
-    if stage_root.exists() {
-        std::fs::remove_dir_all(&stage_root).with_context(|| format!("remove {}", stage_root.display()))?;
+/// `package`, for a command line tool or a desktop app.
+fn run_package(root: &Path, args: &PackageArgs) -> anyhow::Result<ExitCode> {
+    let archive = package::Archive { prefix: &args.prefix, label: &args.label, target: &args.target };
+    let Some(app) = args.app.app(&args.prefix)? else {
+        return pack(root, &archive, &args.binary, &args.files, &args.out);
+    };
+    // Checked on every target, so a workflow's one command line fails on all of them, not on macOS only.
+    let version = args.version.as_ref().context("--app needs --version")?;
+    let from_env = || std::env::var("MACOSX_DEPLOYMENT_TARGET").ok().filter(|v| !v.is_empty());
+    let min_macos = args.min_macos.clone().or_else(from_env).unwrap_or_else(|| "11.0".to_owned());
+    let plist = app.info_plist(version, &min_macos)?;
+    if archive.is_apple() {
+        pack_app(root, &archive, &app, &plist, &args.binary, &args.files, &args.out)
+    } else {
+        pack(root, &archive, &args.binary, &args.files, &args.out)
     }
-    let stage = stage_root.join(&name);
-    std::fs::create_dir_all(&stage).with_context(|| format!("create {}", stage.display()))?;
-    let executable = package::executable(prefix, target);
-    std::fs::copy(root.join(binary), stage.join(&executable)).with_context(|| format!("copy {} into the archive", binary.display()))?;
-    // Sorted by name, so the archive's order is the same every time; a repeated name is refused, not overwritten.
+}
+
+/// `smoke`, for a command line tool or a desktop app.
+fn run_smoke(root: &Path, args: &SmokeArgs) -> anyhow::Result<ExitCode> {
+    let archive = package::Archive { prefix: &args.prefix, label: &args.label, target: &args.target };
+    match (args.app.app(&args.prefix)?, &args.version) {
+        (Some(app), _) => smoke_app(root, &args.dist, &archive, &app, &args.work, Duration::from_secs(args.timeout)),
+        (None, Some(version)) => smoke(root, &args.dist, &archive, version, &args.work),
+        (None, None) => bail!("smoke needs --version, or --app"),
+    }
+}
+
+/// An empty directory at `path`: what was there is removed first.
+fn fresh_dir(path: &Path) -> anyhow::Result<()> {
+    if path.exists() {
+        std::fs::remove_dir_all(path).with_context(|| format!("remove {}", path.display()))?;
+    }
+    std::fs::create_dir_all(path).with_context(|| format!("create {}", path.display()))
+}
+
+/// Copies `files` into `stage`, each by its own name, and gives the names sorted, so the archive's order is the same
+/// every time. A name that is `taken`, or there twice, is refused, not overwritten.
+fn stage_files(root: &Path, stage: &Path, files: &[PathBuf], taken: &str) -> anyhow::Result<Vec<String>> {
     let mut named: Vec<(String, PathBuf)> =
         files.iter().map(|file| (file.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()), file.clone())).collect();
     named.sort();
     for (n, file) in &named {
         ensure!(!n.is_empty(), "{} has no file name to go in the archive by", file.display());
-        ensure!(n != &executable, "{} would overwrite the executable in the archive", file.display());
+        ensure!(n != taken, "{} would overwrite {taken} in the archive", file.display());
+        ensure!(!stage.join(n).exists(), "two files are named {n}: {} would overwrite the other in the archive", file.display());
         std::fs::copy(root.join(file), stage.join(n)).with_context(|| format!("copy {} into the archive", file.display()))?;
     }
+    Ok(named.into_iter().map(|(n, _)| n).collect())
+}
+
+/// `package`: the staged archive and the archive tool.
+fn pack(root: &Path, archive: &package::Archive, binary: &Path, files: &[PathBuf], out: &Path) -> anyhow::Result<ExitCode> {
+    let name = archive.name();
+    let out_dir = root.join(out);
+    let stage_root = out_dir.join("stage");
+    let stage = stage_root.join(&name);
+    fresh_dir(&stage_root)?;
+    std::fs::create_dir_all(&stage).with_context(|| format!("create {}", stage.display()))?;
+    let executable = package::executable(archive.prefix, archive.target);
+    std::fs::copy(root.join(binary), stage.join(&executable)).with_context(|| format!("copy {} into the archive", binary.display()))?;
+    let named = stage_files(root, &stage, files, &executable)?;
     // The entries are listed, sorted, rather than the directory handed over whole: a directory's order is the
     // filesystem's, and the archive's order should be the same on every machine.
-    let mut entries: Vec<String> =
-        std::iter::once(executable.clone()).chain(named.iter().map(|(n, _)| n.clone())).map(|f| format!("{name}/{f}")).collect();
+    let mut entries: Vec<String> = std::iter::once(executable).chain(named).map(|f| format!("{name}/{f}")).collect();
     entries.sort();
     let dest = out_dir.join(archive.file());
-    if target.contains("windows") {
+    if archive.extension() == "zip" {
         run_tool(Command::new("7z").args(["a", "-tzip", "-bso0"]).arg(&dest).args(&entries).current_dir(&stage_root), "7z")?;
     } else {
         let mut tar = Command::new("tar");
@@ -1792,37 +1875,248 @@ fn pack(root: &Path, label: &str, target: &str, binary: &Path, files: &[PathBuf]
         }
         run_tool(&mut tar, "tar")?;
     }
-    std::fs::remove_dir_all(&stage_root).with_context(|| format!("remove {}", stage_root.display()))?;
-    println!("archive={}", dest.strip_prefix(root).unwrap_or(&dest).display());
+    packed(root, &stage_root, &dest)
+}
+
+/// `package --app` for an Apple target: the `.app` beside the files, signed ad hoc, in a zip made by `ditto`, which
+/// keeps what a bundle needs. `codesign` and `ditto` are macOS's own, so it runs only there.
+fn pack_app(
+    root: &Path,
+    archive: &package::Archive,
+    app: &desktop::App,
+    plist: &str,
+    binary: &Path,
+    files: &[PathBuf],
+    out: &Path,
+) -> anyhow::Result<ExitCode> {
+    let name = archive.name();
+    let out_dir = root.join(out);
+    let stage_root = out_dir.join("stage");
+    let stage = stage_root.join(&name);
+    fresh_dir(&stage_root)?;
+    let executable = stage.join(app.executable());
+    let macos = executable.parent().context("the executable has no directory")?;
+    std::fs::create_dir_all(macos).with_context(|| format!("create {}", macos.display()))?;
+    std::fs::copy(root.join(binary), &executable).with_context(|| format!("copy {} into the app", binary.display()))?;
+    let info = stage.join(app.bundle()).join("Contents/Info.plist");
+    std::fs::write(&info, plist).with_context(|| format!("write {}", info.display()))?;
+    stage_files(root, &stage, files, &app.bundle())?;
+    // Ad hoc: enough to run on Apple silicon, not a Developer ID and not notarized.
+    run_tool(Command::new("codesign").args(["--force", "--sign", "-"]).arg(stage.join(app.bundle())), "codesign")?;
+    let dest = out_dir.join(archive.app_file());
+    run_tool(Command::new("ditto").args(["-c", "-k", "--keepParent"]).arg(&stage).arg(&dest), "ditto")?;
+    packed(root, &stage_root, &dest)
+}
+
+/// The archive is made: the stage goes, and its path is printed.
+fn packed(root: &Path, stage_root: &Path, dest: &Path) -> anyhow::Result<ExitCode> {
+    std::fs::remove_dir_all(stage_root).with_context(|| format!("remove {}", stage_root.display()))?;
+    println!("archive={}", dest.strip_prefix(root).unwrap_or(dest).display());
     Ok(ExitCode::SUCCESS)
 }
 
-/// `smoke`: the archive's checksum, its contents, and the executable's `--version`, from where it unpacked.
-fn smoke(root: &Path, dist: &Path, label: &str, version: &str, target: &str, prefix: &str, work: &Path) -> anyhow::Result<ExitCode> {
-    let archive = package::Archive { prefix, label, target };
-    let file = archive.file();
+/// The archive `file` in `dist`, once its SHA-256 is the one `SHA256SUMS` has.
+fn checked_archive(root: &Path, dist: &Path, file: &str) -> anyhow::Result<PathBuf> {
     let dist_dir = root.join(dist);
-    let want = brew::sha_for(&read(&dist_dir.join("SHA256SUMS"))?, &file)?;
-    let got = sha256_of(&dist_dir.join(&file))?;
+    let want = brew::sha_for(&read(&dist_dir.join("SHA256SUMS"))?, file)?;
+    let path = dist_dir.join(file);
+    let got = sha256_of(&path)?;
     ensure!(got == want, "{file}: SHA-256 {got}, expected {want}");
-    let work = root.join(work);
-    if work.exists() {
-        std::fs::remove_dir_all(&work).with_context(|| format!("remove {}", work.display()))?;
-    }
-    std::fs::create_dir_all(&work).with_context(|| format!("create {}", work.display()))?;
-    if archive.extension() == "zip" {
-        run_tool(Command::new("7z").args(["x", "-bso0"]).arg(format!("-o{}", work.display())).arg(dist_dir.join(&file)), "7z")?;
+    Ok(path)
+}
+
+/// Unpacks a `.zip` with 7z or a `.tar.gz` with tar.
+fn unpack(archive: &Path, into: &Path) -> anyhow::Result<()> {
+    if archive.extension().is_some_and(|e| e == "zip") {
+        run_tool(Command::new("7z").args(["x", "-bso0"]).arg(format!("-o{}", into.display())).arg(archive), "7z")
     } else {
-        run_tool(Command::new("tar").arg("-xzf").arg(dist_dir.join(&file)).arg("-C").arg(&work), "tar")?;
+        run_tool(Command::new("tar").arg("-xzf").arg(archive).arg("-C").arg(into), "tar")
     }
-    let cli = work.join(archive.name()).join(package::executable(prefix, target));
+}
+
+/// `smoke`: the archive's checksum, its contents, and the executable's `--version`, from where it unpacked.
+fn smoke(root: &Path, dist: &Path, archive: &package::Archive, version: &str, work: &Path) -> anyhow::Result<ExitCode> {
+    let file = archive.file();
+    let path = checked_archive(root, dist, &file)?;
+    let work = root.join(work);
+    fresh_dir(&work)?;
+    unpack(&path, &work)?;
+    let cli = work.join(archive.name()).join(package::executable(archive.prefix, archive.target));
     let out = Command::new(&cli).arg("--version").output().with_context(|| format!("run {}", cli.display()))?;
     ensure!(out.status.success(), "{} --version failed with {}", cli.display(), out.status);
     let got = String::from_utf8_lossy(&out.stdout).trim().replace('\r', "");
-    let want = format!("{prefix} {version}");
+    let want = format!("{} {version}", archive.prefix);
     ensure!(got == want, "{} printed {got:?}, expected {want:?}", cli.display());
     println!("smoke OK: {file}");
     Ok(ExitCode::SUCCESS)
+}
+
+/// `smoke --app`: the archive's checksum, then the app launched from where it unpacked until Rune's ready receipt.
+fn smoke_app(
+    root: &Path,
+    dist: &Path,
+    archive: &package::Archive,
+    app: &desktop::App,
+    work: &Path,
+    timeout: Duration,
+) -> anyhow::Result<ExitCode> {
+    let file = archive.app_file();
+    let path = checked_archive(root, dist, &file)?;
+    // Absolute: the app gets the receipt's directory by name, wherever it runs.
+    let work = std::path::absolute(root.join(work)).context("--work")?;
+    fresh_dir(&work)?;
+    let unpacked = work.join(archive.name());
+    let ready_dir = work.join("ready");
+    ensure!(unpacked != ready_dir, "the archive can't be named {}", archive.name());
+    let executable = package::executable(archive.prefix, archive.target);
+    // Rune names the receipt after the bundle on macOS, and after the executable elsewhere.
+    let (mut command, id) = if archive.is_apple() {
+        run_tool(Command::new("ditto").args(["-x", "-k"]).arg(&path).arg(&work), "ditto")?;
+        (Command::new(unpacked.join(app.executable())), app.bundle_id().to_owned())
+    } else {
+        unpack(&path, &work)?;
+        let exe = unpacked.join(&executable);
+        if archive.target.contains("linux") {
+            // A display and a Vulkan without a GPU: neither is there on a CI runner.
+            let mut xvfb = Command::new("xvfb-run");
+            xvfb.arg("-a").arg(exe);
+            if std::env::var_os("VK_ICD_FILENAMES").is_none_or(|v| v.is_empty()) {
+                xvfb.env("VK_ICD_FILENAMES", lavapipe(Path::new("/usr/share/vulkan/icd.d"))?);
+            }
+            (xvfb, executable)
+        } else {
+            (Command::new(exe), executable)
+        }
+    };
+    std::fs::create_dir_all(&ready_dir).with_context(|| format!("create {}", ready_dir.display()))?;
+    let log = work.join("app.log");
+    let output = std::fs::File::create(&log).with_context(|| format!("create {}", log.display()))?;
+    command.env("RUNE_READY_DIR", &ready_dir).stdin(std::process::Stdio::null());
+    command.stdout(output.try_clone().context("the app's log")?).stderr(output);
+    let direct = !archive.target.contains("linux");
+    match wait_ready(command, &ready_dir, &id, direct, timeout) {
+        Ok(ready) => {
+            println!("smoke OK: {file} was ready after {} ms", ready.ready_ms);
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(why) => {
+            eprintln!("{}", log_tail(&log).unwrap_or_else(|e| format!("can't read the app's output: {e:#}")));
+            Err(why.context(file))
+        }
+    }
+}
+
+/// Launches the app and waits for its receipt, `<id>.<pid>` in `ready_dir`; the app is stopped however this ends.
+/// `direct` when the process started is the app itself, whose PID the receipt must then name.
+fn wait_ready(mut command: Command, ready_dir: &Path, id: &str, direct: bool, timeout: Duration) -> anyhow::Result<desktop::Ready> {
+    // Its own process group isn't stopped by a Ctrl-C here, so notice one and stop it.
+    let interrupted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGINT, interrupted.clone())
+        .and(signal_hook::flag::register(signal_hook::consts::SIGTERM, interrupted.clone()))
+        .context("can't watch for an interrupt")?;
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let what = command.get_program().to_string_lossy().into_owned();
+    let mut app = Launched(command.spawn().with_context(|| format!("start {what}"))?);
+    let started = Instant::now();
+    loop {
+        // Asked before the receipt is looked for: a crashed app leaves its receipt behind, which doesn't count.
+        if let Some(status) = app.0.try_wait().context("wait for the app")? {
+            bail!("the app exited before it was seen ready and running, with {status}");
+        }
+        let mut others = Vec::new();
+        for entry in std::fs::read_dir(ready_dir).with_context(|| format!("read {}", ready_dir.display()))? {
+            let entry = entry.with_context(|| format!("read {}", ready_dir.display()))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if desktop::is_receipt(&name, id, direct.then(|| app.0.id())) {
+                return Ok(desktop::ready(&name, id, &read(&entry.path())?)?);
+            }
+            others.push(name);
+        }
+        ensure!(!interrupted.load(std::sync::atomic::Ordering::Relaxed), "interrupted");
+        if started.elapsed() >= timeout {
+            let others = if others.is_empty() { String::new() } else { format!("; there is {}", others.join(", ")) };
+            bail!("no ready receipt for {id} within {} s{others}", timeout.as_secs());
+        }
+        poll();
+    }
+}
+
+/// Between two looks at what another process does.
+#[expect(clippy::disallowed_methods, reason = "another process's file and exit: std has no event for them")]
+fn poll() {
+    std::thread::sleep(Duration::from_millis(50));
+}
+
+/// A process this command started, in a group of its own on Unix; it and its group are stopped when this goes.
+struct Launched(std::process::Child);
+
+impl Launched {
+    /// Sends `signal` to the whole group, whose number no stranger gets while a process is in it. Once the last one is
+    /// gone the number is free again, but this runs within moments of that, and numbers are given out in turn.
+    #[cfg(unix)]
+    fn signal(&mut self, signal: &str) {
+        let group = format!("-{}", self.0.id());
+        // The shell's own `kill`: always there, and `--` before a group is understood by it on Linux and macOS.
+        // It fails when nobody is left in the group, which is what is wanted.
+        let _ = Command::new("sh").args(["-c", "kill -s \"$1\" -- \"$2\" 2>/dev/null", "sh", signal, &group]).status();
+    }
+
+    #[cfg(windows)]
+    fn signal(&mut self, _: &str) {
+        let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &self.0.id().to_string()]).output();
+    }
+
+    /// Whether it exited within five seconds.
+    fn exits(&mut self) -> bool {
+        let asked = Instant::now();
+        while asked.elapsed() < Duration::from_secs(5) {
+            if matches!(self.0.try_wait(), Ok(Some(_))) {
+                return true;
+            }
+            poll();
+        }
+        false
+    }
+}
+
+impl Drop for Launched {
+    fn drop(&mut self) {
+        self.signal("TERM");
+        self.exits();
+        // Who is left: a process that didn't listen, or a child that outlived the first.
+        self.signal("KILL");
+        let _ = self.0.kill();
+        if !self.exits() {
+            eprintln!("warning: process {} didn't stop", self.0.id());
+        }
+    }
+}
+
+/// Mesa's Vulkan driver without a GPU, from the directory where drivers are listed.
+fn lavapipe(dir: &Path) -> anyhow::Result<PathBuf> {
+    let missing =
+        || format!("no lavapipe driver (lvp_icd*.json) in {}: install mesa-vulkan-drivers, or set VK_ICD_FILENAMES", dir.display());
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).with_context(missing)? {
+        let path = entry.with_context(missing)?.path();
+        let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        if name.starts_with("lvp_icd") && path.extension().is_some_and(|e| e == "json") {
+            found.push(path);
+        }
+    }
+    found.into_iter().min().with_context(missing)
+}
+
+/// The end of the app's output, for the log of a run that failed.
+fn log_tail(path: &Path) -> anyhow::Result<String> {
+    use std::io::Seek as _;
+    let mut file = std::fs::File::open(path)?;
+    let from = file.metadata()?.len().saturating_sub(8 * 1024);
+    file.seek(std::io::SeekFrom::Start(from))?;
+    let mut tail = Vec::new();
+    file.take(8 * 1024).read_to_end(&mut tail)?;
+    Ok(String::from_utf8_lossy(&tail).trim_end().to_owned())
 }
 
 /// A file's SHA-256, by `sha256sum` or macOS's `shasum -a 256`.

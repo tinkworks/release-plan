@@ -28,6 +28,16 @@ impl Archive<'_> {
     pub fn file(&self) -> String {
         format!("{}.{}", self.name(), self.extension())
     }
+
+    /// Whether it is for macOS.
+    pub fn is_apple(&self) -> bool {
+        self.target.ends_with("-apple-darwin")
+    }
+
+    /// The archive file of a desktop app: a zip for macOS too, whose Finder opens one and keeps the bundle whole.
+    pub fn app_file(&self) -> String {
+        if self.is_apple() { format!("{}.zip", self.name()) } else { self.file() }
+    }
 }
 
 /// The executable's name in the archive: the prefix, `.exe` for a Windows target.
@@ -53,6 +63,13 @@ mod tests {
         assert_eq!(windows.file(), "rb-0.4.0-x86_64-pc-windows-msvc.zip");
         let dev = Archive { label: "0.4.0-dev.20261217.abc1234", ..unix };
         assert_eq!(dev.name(), "rb-0.4.0-dev.20261217.abc1234-x86_64-unknown-linux-musl");
+        // A desktop app differs on macOS only.
+        let mac = Archive { target: "aarch64-apple-darwin", ..unix };
+        assert_eq!(
+            (mac.file(), mac.app_file()),
+            ("rb-0.4.0-aarch64-apple-darwin.tar.gz".into(), "rb-0.4.0-aarch64-apple-darwin.zip".into())
+        );
+        assert_eq!((unix.app_file(), windows.app_file()), (unix.file(), windows.file()));
     }
 
     #[test]

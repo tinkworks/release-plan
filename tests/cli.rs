@@ -1919,6 +1919,161 @@ fn package_makes_an_archive_smoke_verifies_and_runs_it() {
     assert_eq!(release_plan(&root, &smoke_args).0, Some(2));
 }
 
+/// Two files of one name would be one file in the archive, so they are refused.
+#[test]
+fn package_refuses_two_files_of_one_name() {
+    let root = tool("package-twice", "0.4.0", "0.3.0");
+    std::fs::create_dir_all(root.join("docs")).expect("mkdir");
+    std::fs::write(root.join("docs/README.md"), "another\n").expect("write");
+    let args = ["package", "--label", "1", "--target", "x86_64-unknown-linux-gnu", "--binary", "Cargo.toml", "--file", "README.md"];
+    assert_eq!(release_plan(&root, &args).0, Some(0));
+    assert_eq!(release_plan(&root, &[&args[..], &["--file", "docs/README.md"]].concat()).0, Some(2));
+}
+
+/// Writes `SHA256SUMS` in `dist` for `file`, as the release does.
+#[cfg(unix)]
+fn write_sums(dist: &Path, file: &str) {
+    let hash = |tool: &str, args: &[&str]| Command::new(tool).args(args).arg(dist.join(file)).output().ok().filter(|o| o.status.success());
+    let out = hash("sha256sum", &[]).or_else(|| hash("shasum", &["-a", "256"])).expect("a SHA-256 tool");
+    let sha = String::from_utf8_lossy(&out.stdout).split_whitespace().next().expect("a sha").to_owned();
+    std::fs::write(dist.join("SHA256SUMS"), format!("{sha}  {file}\n")).expect("write");
+}
+
+/// What a stand-in for a Rune app does to say it is ready: the receipt `$1`, by its own process.
+#[cfg(unix)]
+const RECEIPT: &str = r#"receipt() { printf '{"pid":%s,"bundle_id":"%s","ready_ms":412,"rune":"0.1.0"}\n' "$$" "$1" > "$RUNE_READY_DIR/.t"; mv "$RUNE_READY_DIR/.t" "$RUNE_READY_DIR/$1.$$"; }
+"#;
+
+/// A desktop app for Linux: packaged like a tool, launched through `xvfb-run` until its receipt is there. Each stand-in
+/// app is a script, and `xvfb-run` one that starts it as a child, as the real one does.
+#[cfg(unix)]
+#[test]
+fn smoke_launches_a_desktop_app_until_it_is_ready_and_stops_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = tool("desktop-smoke", "0.4.0", "0.3.0");
+    let script = |path: &Path, text: &str| {
+        std::fs::write(path, format!("#!/bin/sh\n{text}")).expect("write");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    };
+    std::fs::create_dir_all(root.join("bin")).expect("mkdir");
+    script(&root.join("bin/xvfb-run"), "[ \"$1\" = -a ] || exit 9\nshift\n\"$@\"\n");
+    let path = PathBuf::from(format!("{}:{}", root.join("bin").display(), std::env::var("PATH").unwrap_or_default()));
+    let names = ["--label", "0.4.0", "--target", "x86_64-unknown-linux-gnu", "--prefix", "demo-app"];
+    let app = ["--app", "Demo", "--bundle-id", "com.example.demo"];
+    let file = "demo-app-0.4.0-x86_64-unknown-linux-gnu.tar.gz";
+    // The exit code, stdout and stderr of a smoke test of an app that is this script; and its PID, which it notes.
+    let smoke = |body: &str, timeout: &str| {
+        let pid_file = root.join("pid");
+        script(&root.join("app"), &format!("{RECEIPT}echo $$ > '{}'\n{body}\n", pid_file.display()));
+        let package = [&["package", "--binary", "app", "--version", "0.4.0"][..], &names, &app].concat();
+        assert_eq!(release_plan(&root, &package), (Some(0), format!("archive=dist/{file}\n")));
+        write_sums(&root.join("dist"), file);
+        let args = [&["smoke", "--timeout", timeout][..], &names, &app].concat();
+        let result = release_plan_with_path(&root, &args, &path, &[("VK_ICD_FILENAMES", "/none.json")]);
+        let pid = std::fs::read_to_string(&pid_file).expect("the app ran").trim().to_owned();
+        let running = Command::new("ps").args(["-p", &pid, "-o", "stat="]).output().expect("ps");
+        let stat = String::from_utf8_lossy(&running.stdout).trim().to_owned();
+        assert!(stat.is_empty() || stat.starts_with('Z'), "the app still runs ({stat}) after: {body}");
+        result
+    };
+
+    let (code, out, err) = smoke("receipt demo-app; exec sleep 100", "60");
+    assert_eq!((code, out), (Some(0), format!("smoke OK: {file} was ready after 412 ms\n")), "{err}");
+    // It doesn't listen to TERM.
+    assert_eq!(smoke("trap '' TERM; receipt demo-app; while :; do sleep 1; done", "60").0, Some(0));
+    let failed = |body: &str, timeout: &str, why: &str| {
+        let (code, out, err) = smoke(body, timeout);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{body}: {err}");
+        assert!(err.contains(why), "{body}: {err}");
+    };
+    failed("echo boom >&2; exit 3", "60", "boom");
+    failed("exit 3", "60", "exited before it was seen ready");
+    failed("exec sleep 100", "1", "no ready receipt for demo-app within 1 s");
+    failed("receipt another-app; exec sleep 100", "1", "there is another-app.");
+    failed("echo '{}' > \"$RUNE_READY_DIR/demo-app.$$\"; exec sleep 100", "60", "is for process null");
+
+    // Nothing is launched from an archive that isn't the one listed.
+    std::fs::write(root.join("dist/SHA256SUMS"), format!("{}  {file}\n", "0".repeat(64))).expect("write");
+    std::fs::remove_file(root.join("pid")).expect("remove");
+    assert_eq!(release_plan(&root, &[&["smoke"][..], &names, &app].concat()).0, Some(2));
+    assert!(!root.join("pid").exists());
+}
+
+/// An app for macOS: a signed `.app` with its Info.plist in a zip, launched from there. macOS only, as `codesign` is.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_mac_app_is_bundled_signed_and_launched() {
+    let root = tool("desktop-mac", "0.4.0", "0.3.0");
+    let names = ["--label", "0.4.0-rc.1", "--target", "aarch64-apple-darwin", "--prefix", "demo-app"];
+    let app = ["--app", "Demo", "--bundle-id", "com.example.demo"];
+    let name = "demo-app-0.4.0-rc.1-aarch64-apple-darwin";
+    let package = |binary: &str| {
+        let own = ["package", "--binary", binary, "--version", "0.4.0-rc.1", "--min-macos", "12.0", "--file", "README.md"];
+        assert_eq!(release_plan(&root, &[&own[..], &names, &app].concat()), (Some(0), format!("archive=dist/{name}.zip\n")));
+        write_sums(&root.join("dist"), &format!("{name}.zip"));
+    };
+    let ok = |tool: &str, args: &[&str]| {
+        let out = Command::new(tool).args(args).current_dir(&root).output().expect(tool);
+        assert!(out.status.success(), "{tool} {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    // A real executable: the bundle's signature and Info.plist hold after the way through the zip.
+    package(env!("CARGO_BIN_EXE_release-plan"));
+    ok("ditto", &["-x", "-k", &format!("dist/{name}.zip"), "out"]);
+    let bundle = format!("out/{name}/Demo.app");
+    assert!(root.join("out").join(name).join("README.md").is_file());
+    ok("codesign", &["--verify", "--strict", &bundle]);
+    let plist = |key: &str| ok("plutil", &["-extract", key, "raw", &format!("{bundle}/Contents/Info.plist")]);
+    assert_eq!(plist("CFBundleIdentifier"), "com.example.demo");
+    assert_eq!((plist("CFBundleShortVersionString"), plist("LSMinimumSystemVersion")), ("0.4.0".into(), "12.0".into()));
+
+    // The receipt has to be the launched process's own.
+    let smoke = |body: &str, timeout: &str| {
+        std::fs::write(root.join("app"), format!("#!/bin/sh\n{RECEIPT}{body}\n")).expect("write");
+        ok("chmod", &["755", "app"]);
+        package("app");
+        release_plan(&root, &[&["smoke", "--timeout", timeout][..], &names, &app].concat())
+    };
+    assert_eq!(
+        smoke("receipt com.example.demo; exec sleep 100", "60"),
+        (Some(0), format!("smoke OK: {name}.zip was ready after 412 ms\n"))
+    );
+    assert_eq!(
+        smoke(
+            r#"echo '{"pid":1,"bundle_id":"com.example.demo","ready_ms":1}' > "$RUNE_READY_DIR/com.example.demo.1"; exec sleep 100"#,
+            "1"
+        ),
+        (Some(2), String::new())
+    );
+}
+
+/// Stopping `smoke` stops the app too, though it is in a process group of its own.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_smoke_stops_the_app() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = tool("desktop-interrupt", "0.4.0", "0.3.0");
+    let script = |name: &str, text: &str| {
+        std::fs::write(root.join(name), format!("#!/bin/sh\n{text}")).expect("write");
+        std::fs::set_permissions(root.join(name), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    };
+    // The app stops the smoke test that waits for it, whose PID the stand-in for xvfb-run has as its parent.
+    script("xvfb-run", "shift\nSMOKE=$PPID \"$@\"\n");
+    script("app", &format!("echo $$ > '{}'\nkill -TERM $SMOKE\nexec sleep 100\n", root.join("pid").display()));
+    let names = ["--label", "1", "--target", "x86_64-unknown-linux-gnu", "--prefix", "a", "--app", "A", "--bundle-id", "com.example.a"];
+    assert_eq!(release_plan(&root, &[&["package", "--binary", "app", "--version", "1.0.0"][..], &names].concat()).0, Some(0));
+    write_sums(&root.join("dist"), "a-1-x86_64-unknown-linux-gnu.tar.gz");
+    let path = PathBuf::from(format!("{}:{}", root.display(), std::env::var("PATH").unwrap_or_default()));
+    let (code, _, err) = release_plan_with_path(&root, &[&["smoke"][..], &names].concat(), &path, &[("VK_ICD_FILENAMES", "/none.json")]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("interrupted"), "{err}");
+    let pid = std::fs::read_to_string(root.join("pid")).expect("the app ran");
+    let running = Command::new("ps").args(["-p", pid.trim(), "-o", "stat="]).output().expect("ps");
+    let stat = String::from_utf8_lossy(&running.stdout).trim().to_owned();
+    assert!(stat.is_empty() || stat.starts_with('Z'), "the app still runs ({stat})");
+}
+
 /// `release` opens the release pull request: guard first, then the version, the changelog and the branch, against
 /// a real origin and a fake gh.
 #[cfg(unix)]
