@@ -25,6 +25,10 @@ const MAX_TEXT: usize = 16 << 20;
 /// Far above real paths, and soon reached by a path dependency through a link back up (`a/a` to `a`), which would
 /// make longer paths without end.
 const MAX_DEPTH: usize = 64;
+/// The longest path a manifest may name, in bytes: as long as Linux opens.
+const MAX_PATH: usize = 4096;
+/// The longest glob for one part of a path, in bytes: as long as a file's name can be. Each name is compared with it.
+const MAX_GLOB: usize = 255;
 
 /// A workspace member whose version is its own and isn't the root's.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,7 +55,8 @@ pub struct Member {
 /// A manifest that can't be read or has a version that isn't one, a `members` or `exclude` that isn't a list of
 /// paths, a glob with `**`, a missing manifest of a member that a `members` entry without a glob or a path dependency
 /// names, a workspace past the limits (10,000 members or paths its globs pass through, 100,000 directory names they are
-/// compared with, 64 parts in a path, 16 MiB of manifests), or what `read` or `dirs` return.
+/// compared with, 64 parts in a path, 4,096 bytes in a path a manifest names, 255 in one part of a glob, 16 MiB of
+/// manifests), or what `read` or `dirs` return.
 pub fn own_versions<E: From<Error>>(
     root: &str,
     version: &Version,
@@ -60,20 +65,16 @@ pub fn own_versions<E: From<Error>>(
 ) -> Result<Vec<Member>, E> {
     let table = manifest::parse(root)?;
     let Some(workspace) = table.get("workspace") else { return Ok(Vec::new()) };
-    let paths = |key: &str| -> Result<Vec<String>, Error> {
+    let paths = |key: &str| -> Result<Vec<&str>, Error> {
         let Some(list) = workspace.get(key) else { return Ok(Vec::new()) };
         let list = list.as_array().ok_or_else(|| Error(format!("workspace.{key} isn't a list")))?;
-        list.iter()
-            .map(|p| p.as_str().map(str::to_owned).ok_or_else(|| Error(format!("workspace.{key} has an entry that isn't a path"))))
-            .collect()
+        list.iter().map(|p| short(p.as_str().ok_or_else(|| Error(format!("workspace.{key} has an entry that isn't a path")))?)).collect()
     };
     let (members, exclude) = (paths("members")?, paths("exclude")?);
-    let exclude: BTreeSet<Vec<String>> = exclude.iter().map(|p| normal(p, &[])).collect();
+    let exclude = Directories::new(exclude.iter().copied());
     // An entry without a glob is named outright, and `exclude` doesn't take what is under it.
-    let named: BTreeSet<Vec<String>> = members.iter().filter(|m| !is_glob(m)).map(|m| normal(m, &[])).collect();
-    // Looks up each directory above `dir`, so that the time doesn't grow with the number of entries times that of paths.
-    let under = |entries: &BTreeSet<Vec<String>>, dir: &[String]| (0..=dir.len().min(MAX_DEPTH)).any(|n| entries.contains(&dir[..n]));
-    let excluded = |dir: &[String]| under(&exclude, dir) && !under(&named, dir);
+    let named = Directories::new(members.iter().copied().filter(|m| !is_glob(m)));
+    let excluded = |dir: &[String]| exclude.hold(dir) && !named.hold(dir);
 
     let mut queue = Queue::default();
     if table.get("package").is_some() {
@@ -90,10 +91,8 @@ pub fn own_versions<E: From<Error>>(
     let mut found = Vec::new();
     let mut missing = Vec::new();
     let mut read_so_far = 0_usize;
+    let mut shared = BTreeSet::new();
     while let Some(dir) = queue.next.pop_front() {
-        if dir.len() > MAX_DEPTH {
-            return Err(too_deep(&dir).into());
-        }
         let path = if dir.is_empty() { ".".to_owned() } else { dir.join("/") };
         let text = if dir.is_empty() {
             root.to_owned()
@@ -109,8 +108,12 @@ pub fn own_versions<E: From<Error>>(
         }
         let member = manifest::parse(&text).map_err(|e| Error(format!("{path}/Cargo.toml: {e}")))?;
         for dep in path_dependencies(&member, workspace) {
-            // From the member's directory, or the root's for one it takes from `[workspace.dependencies]`.
-            let dep = normal(&dep.path, if dep.inherited { &[] } else { &dir });
+            let dep = match dep {
+                PathDependency::Own(path) => normal(short(path)?, &dir),
+                // The same directory for every member that takes it: once is enough.
+                PathDependency::Shared(path) if shared.insert(path) => normal(short(path)?, &[]),
+                PathDependency::Shared(_) => continue,
+            };
             if dep.first().is_none_or(|first| first != "..") && !excluded(&dep) {
                 queue.push(dep, true)?;
             }
@@ -162,14 +165,16 @@ fn publishes(member: &Table) -> bool {
     }
 }
 
-/// A path dependency: its path, and whether it is the workspace's (`{ workspace = true }`), whose path is from the root.
-struct PathDependency {
-    path: String,
-    inherited: bool,
+/// A path dependency's path.
+enum PathDependency<'m, 'w> {
+    /// Written in the member's manifest, from its directory.
+    Own(&'m str),
+    /// The workspace's (`{ workspace = true }`), from the root.
+    Shared(&'w str),
 }
 
 /// The path dependencies of a manifest, normal, dev and build, for any target, as Cargo follows them to find members.
-fn path_dependencies(member: &Table, workspace: &Value) -> Vec<PathDependency> {
+fn path_dependencies<'m, 'w>(member: &'m Table, workspace: &'w Value) -> Vec<PathDependency<'m, 'w>> {
     let kinds = ["dependencies", "dev-dependencies", "dev_dependencies", "build-dependencies", "build_dependencies"];
     let targets = member.get("target").and_then(Value::as_table).into_iter().flat_map(|t| t.values()).filter_map(Value::as_table);
     let tables = std::iter::once(member).chain(targets).flat_map(|t| kinds.iter().filter_map(move |k| t.get(*k)?.as_table()));
@@ -177,11 +182,11 @@ fn path_dependencies(member: &Table, workspace: &Value) -> Vec<PathDependency> {
     let mut found = Vec::new();
     for (name, dep) in tables.flatten() {
         if let Some(path) = dep.get("path").and_then(Value::as_str) {
-            found.push(PathDependency { path: path.to_owned(), inherited: false });
+            found.push(PathDependency::Own(path));
         } else if dep.get("workspace").and_then(Value::as_bool) == Some(true)
             && let Some(path) = shared.and_then(|s| s.get(name)?.get("path")?.as_str())
         {
-            found.push(PathDependency { path: path.to_owned(), inherited: true });
+            found.push(PathDependency::Shared(path));
         }
     }
     found
@@ -201,6 +206,9 @@ impl Queue {
             *already |= named;
             return Ok(());
         }
+        if dir.len() > MAX_DEPTH {
+            return Err(too_deep(&dir));
+        }
         if self.seen.len() >= MAX_MEMBERS {
             return Err(too_many());
         }
@@ -208,6 +216,45 @@ impl Queue {
         self.next.push_back(dir);
         Ok(())
     }
+}
+
+/// The directories a list of paths names, as a tree, so that looking one up takes time for its own parts only.
+#[derive(Default)]
+struct Directories {
+    named: bool,
+    below: BTreeMap<String, Directories>,
+}
+
+impl Directories {
+    fn new<'a>(paths: impl Iterator<Item = &'a str>) -> Self {
+        let mut root = Self::default();
+        // A member's path is never deeper than the limit, so a deeper one holds none.
+        for parts in paths.map(|p| normal(p, &[])).filter(|parts| parts.len() <= MAX_DEPTH) {
+            parts.into_iter().fold(&mut root, |at, part| at.below.entry(part).or_default()).named = true;
+        }
+        root
+    }
+
+    /// Whether `dir` is one of them or under one.
+    fn hold(&self, dir: &[String]) -> bool {
+        let mut at = self;
+        for part in dir {
+            if at.named {
+                return true;
+            }
+            let Some(next) = at.below.get(part) else { return false };
+            at = next;
+        }
+        at.named
+    }
+}
+
+/// `path`, when it isn't longer than a path can be.
+fn short(path: &str) -> Result<&str, Error> {
+    if path.len() > MAX_PATH {
+        return Err(Error(format!("a path in a manifest has {} bytes, and at most {MAX_PATH} are read", path.len())));
+    }
+    Ok(path)
 }
 
 fn too_many() -> Error {
@@ -253,6 +300,13 @@ impl Globs {
                     dir.push(part.clone());
                 }
                 continue;
+            }
+            if part.len() > MAX_GLOB {
+                return Err(Error(format!(
+                    "a glob in workspace.members has a part of {} bytes, and at most {MAX_GLOB} are read",
+                    part.len()
+                ))
+                .into());
             }
             let glob = tokens(part);
             let mut next = Vec::new();
@@ -540,6 +594,38 @@ mod tests {
         let names: Vec<String> = (0..40).map(|i| format!("d{i}")).collect();
         let manifest = format!("[package]\nname = 'a'\n# {}\n", "x".repeat(1 << 19));
         assert_eq!(everywhere(&["*".to_owned()], &names, Some(&manifest)), "the members' manifests are more than 16 MiB");
+    }
+
+    #[test]
+    fn long_paths_and_globs_are_refused_before_they_cost_anything() {
+        let too_long = "a path in a manifest has 5000 bytes, and at most 4096 are read";
+        // Each `[` without a `]` was looked for to the end of the entry.
+        assert_eq!(everywhere(&["[".repeat(5000)], &[], None), too_long);
+        assert_eq!(
+            everywhere(&["[".repeat(256)], &[], None),
+            "a glob in workspace.members has a part of 256 bytes, and at most 255 are read"
+        );
+        let root = |exclude: &str, shared: &str| {
+            format!("[workspace]\nmembers = ['a']\nexclude = ['{exclude}']\n[workspace.dependencies]\nv = {{ path = '{shared}' }}\n")
+        };
+        let long = "x".repeat(5000);
+        let (inherits, own) = (
+            package("a", "version = '1.0.0'\n[dependencies]\nv.workspace = true"),
+            package("a", &format!("version = '1.0.0'\n[dependencies]\nv = {{ path = '{long}' }}")),
+        );
+        let err = |root: &str, a: &str| find(root, &[("a/Cargo.toml", a)]).unwrap_err().to_string();
+        assert_eq!(err(&root("e", &long), &inherits), too_long);
+        assert_eq!(err(&root("e", "v"), &own), too_long);
+        assert_eq!(err(&root(&long, "v"), &inherits), too_long);
+    }
+
+    #[test]
+    fn a_path_dependency_too_deep_is_refused_unless_excluded() {
+        let a = package("a", &format!("version = '1.0.0'\n[dependencies]\nv = {{ path = '../v/{}' }}", ["d"; 64].join("/")));
+        let files = [("a/Cargo.toml", a.as_str())];
+        let deep = find("[workspace]\nmembers = ['a']\n", &files).unwrap_err().to_string();
+        assert_eq!(deep, "a member's path has more than 64 parts: v/d/d/...");
+        assert_eq!(find("[workspace]\nmembers = ['a']\nexclude = ['v']\n", &files).unwrap(), ["a a 1.0.0"]);
     }
 
     #[test]
