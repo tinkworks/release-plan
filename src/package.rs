@@ -2,6 +2,8 @@
 //! tool. The name is the contract other tools read (`cargo binstall`'s pkg-url, the formula's URLs), so it is here,
 //! tested, and the archive is checked against it by [`crate::binstall`] and [`crate::brew`].
 
+use crate::Error;
+
 /// One archive of a release: `<prefix>-<label>-<target>`, `.zip` on Windows and `.tar.gz` elsewhere.
 #[derive(Clone, Copy, Debug)]
 pub struct Archive<'a> {
@@ -14,6 +16,14 @@ pub struct Archive<'a> {
 }
 
 impl Archive<'_> {
+    /// Refuses a name that would be a path: the archive and what is staged for it stay where they are asked for.
+    pub fn check(&self) -> Result<(), Error> {
+        match [self.prefix, self.label, self.target].into_iter().find(|part| part.contains(['/', '\\'])) {
+            Some(part) => Err(Error(format!("{part:?} can't be in an archive's name: it has a slash"))),
+            None => Ok(()),
+        }
+    }
+
     /// The top-level directory inside, `rb-0.4.0-x86_64-unknown-linux-gnu`.
     pub fn name(&self) -> String {
         format!("{}-{}-{}", self.prefix, self.label, self.target)
@@ -27,6 +37,16 @@ impl Archive<'_> {
     /// The archive file, `<name>.<extension>`.
     pub fn file(&self) -> String {
         format!("{}.{}", self.name(), self.extension())
+    }
+
+    /// Whether it is for macOS.
+    pub fn is_apple(&self) -> bool {
+        self.target.ends_with("-apple-darwin")
+    }
+
+    /// The archive file of a desktop app: a zip for macOS too, whose Finder opens one and keeps the bundle whole.
+    pub fn app_file(&self) -> String {
+        if self.is_apple() { format!("{}.zip", self.name()) } else { self.file() }
     }
 }
 
@@ -53,6 +73,22 @@ mod tests {
         assert_eq!(windows.file(), "rb-0.4.0-x86_64-pc-windows-msvc.zip");
         let dev = Archive { label: "0.4.0-dev.20261217.abc1234", ..unix };
         assert_eq!(dev.name(), "rb-0.4.0-dev.20261217.abc1234-x86_64-unknown-linux-musl");
+        // A desktop app differs on macOS only.
+        let mac = Archive { target: "aarch64-apple-darwin", ..unix };
+        assert_eq!(
+            (mac.file(), mac.app_file()),
+            ("rb-0.4.0-aarch64-apple-darwin.tar.gz".into(), "rb-0.4.0-aarch64-apple-darwin.zip".into())
+        );
+        assert_eq!((unix.app_file(), windows.app_file()), (unix.file(), windows.file()));
+    }
+
+    #[test]
+    fn a_name_that_is_a_path_is_refused() {
+        let good = Archive { prefix: "rb", label: "0.4.0", target: "x86_64-unknown-linux-gnu" };
+        assert!(good.check().is_ok());
+        for bad in [Archive { label: "x/../../../esc", ..good }, Archive { target: "a\\b", ..good }, Archive { prefix: "/rb", ..good }] {
+            assert!(bad.check().is_err(), "{bad:?}");
+        }
     }
 
     #[test]

@@ -1919,6 +1919,203 @@ fn package_makes_an_archive_smoke_verifies_and_runs_it() {
     assert_eq!(release_plan(&root, &smoke_args).0, Some(2));
 }
 
+/// Two files of one name would be one file in the archive, so they are refused.
+#[test]
+fn package_refuses_two_files_of_one_name() {
+    let root = tool("package-twice", "0.4.0", "0.3.0");
+    std::fs::create_dir_all(root.join("docs")).expect("mkdir");
+    std::fs::write(root.join("docs/README.md"), "another\n").expect("write");
+    let args = ["package", "--label", "1", "--target", "x86_64-unknown-linux-gnu", "--binary", "Cargo.toml", "--file", "README.md"];
+    assert_eq!(release_plan(&root, &args).0, Some(0));
+    assert_eq!(release_plan(&root, &[&args[..], &["--file", "docs/README.md"]].concat()).0, Some(2));
+}
+
+/// Writes `SHA256SUMS` in `dist` for `file`, as the release does.
+#[cfg(unix)]
+fn write_sums(dist: &Path, file: &str) {
+    let hash = |tool: &str, args: &[&str]| Command::new(tool).args(args).arg(dist.join(file)).output().ok().filter(|o| o.status.success());
+    let out = hash("sha256sum", &[]).or_else(|| hash("shasum", &["-a", "256"])).expect("a SHA-256 tool");
+    let sha = String::from_utf8_lossy(&out.stdout).split_whitespace().next().expect("a sha").to_owned();
+    std::fs::write(dist.join("SHA256SUMS"), format!("{sha}  {file}\n")).expect("write");
+}
+
+/// What a stand-in for a Rune app does to say it is ready: the receipt `$1`, by its own process.
+#[cfg(unix)]
+const RECEIPT: &str = r#"receipt() { printf '{"pid":%s,"bundle_id":"%s","ready_ms":412,"rune":"0.1.0"}\n' "$$" "$1" > "$RUNE_READY_DIR/.t"; mv "$RUNE_READY_DIR/.t" "$RUNE_READY_DIR/$1.$$"; }
+"#;
+
+/// A stand-in for a desktop app, which is a script, packaged for `target` and smoke tested.
+#[cfg(unix)]
+struct DesktopSmoke {
+    root: PathBuf,
+    path: PathBuf,
+    target: &'static str,
+}
+
+#[cfg(unix)]
+impl DesktopSmoke {
+    /// `xvfb-run` is a script too, that starts the app as a child and takes its time after it, as the real one does.
+    fn new(name: &str, target: &'static str) -> Self {
+        let root = tool(name, "0.4.0", "0.3.0");
+        std::fs::create_dir_all(root.join("bin")).expect("mkdir");
+        let path = PathBuf::from(format!("{}:{}", root.join("bin").display(), std::env::var("PATH").unwrap_or_default()));
+        let new = Self { root, path, target };
+        new.script("bin/xvfb-run", "[ \"$1\" = -a ] || exit 9\nshift\n\"$@\"\nstatus=$?\nsleep 1.5\nexit $status\n");
+        new
+    }
+
+    fn script(&self, path: &str, text: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = self.root.join(path);
+        std::fs::write(&path, format!("#!/bin/sh\n{text}")).expect("write");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    fn args<'a>(&self, own: &[&'a str]) -> Vec<&'a str> {
+        let app = ["--label", "0.4.0", "--target", self.target, "--prefix", "demo-app", "--app", "Demo", "--bundle-id", "com.example.demo"];
+        [own, &app].concat()
+    }
+
+    fn file(&self) -> String {
+        format!("demo-app-0.4.0-{}.tar.gz", self.target)
+    }
+
+    /// The exit code, stdout and stderr for an app that does `body`, which must not run any more afterwards.
+    fn run(&self, body: &str, timeout: &str) -> (Option<i32>, String, String) {
+        let pid_file = self.root.join("pid");
+        self.script("app", &format!("{RECEIPT}echo $$ > '{}'\n{body}\n", pid_file.display()));
+        let package = self.args(&["package", "--binary", "app", "--version", "0.4.0"]);
+        assert_eq!(release_plan(&self.root, &package), (Some(0), format!("archive=dist/{}\n", self.file())));
+        write_sums(&self.root.join("dist"), &self.file());
+        let smoke = self.args(&["smoke", "--timeout", timeout]);
+        let result = release_plan_with_path(&self.root, &smoke, &self.path, &[("VK_ICD_FILENAMES", "/none.json")]);
+        let pid = std::fs::read_to_string(&pid_file).expect("the app ran").trim().to_owned();
+        let running = Command::new("ps").args(["-p", &pid, "-o", "stat="]).output().expect("ps");
+        let stat = String::from_utf8_lossy(&running.stdout).trim().to_owned();
+        assert!(stat.is_empty() || stat.starts_with('Z'), "the app still runs ({stat}) after: {body}");
+        result
+    }
+
+    fn passes(&self, body: &str) {
+        let (code, out, err) = self.run(body, "60");
+        assert_eq!((code, out), (Some(0), format!("smoke OK: {} was ready after 412 ms\n", self.file())), "{body}: {err}");
+    }
+
+    fn fails(&self, body: &str, timeout: &str, why: &str) {
+        let (code, out, err) = self.run(body, timeout);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{body}: {err}");
+        assert!(err.contains(why), "{body}: {err}");
+    }
+}
+
+/// A desktop app for Linux: packaged like a tool, launched through `xvfb-run` until its receipt is there.
+#[cfg(unix)]
+#[test]
+fn smoke_launches_a_desktop_app_until_it_is_ready_and_stops_it() {
+    let smoke = DesktopSmoke::new("desktop-smoke", "x86_64-unknown-linux-gnu");
+    smoke.passes("receipt demo-app; exec sleep 100");
+    smoke.fails("echo boom >&2; exit 3", "60", "boom");
+    smoke.fails("exit 3", "60", "exited before it was seen ready");
+    smoke.fails("exec sleep 100", "1", "no ready receipt for demo-app within 1 s");
+    smoke.fails("receipt another-app; exec sleep 100", "1", "there is another-app.");
+    smoke.fails("echo '{}' > \"$RUNE_READY_DIR/demo-app.$$\"; exec sleep 100", "60", "is for process null");
+
+    // Nothing is launched from an archive that isn't the one listed.
+    std::fs::write(smoke.root.join("dist/SHA256SUMS"), format!("{}  {}\n", "0".repeat(64), smoke.file())).expect("write");
+    std::fs::remove_file(smoke.root.join("pid")).expect("remove");
+    assert_eq!(release_plan(&smoke.root, &smoke.args(&["smoke"])).0, Some(2));
+    assert!(!smoke.root.join("pid").exists());
+}
+
+/// A receipt isn't enough: the app has to stay, whether it is launched directly or `xvfb-run` outlives it.
+#[cfg(unix)]
+#[test]
+fn smoke_fails_an_app_that_exits_right_after_its_receipt() {
+    for (name, target) in [("desktop-exits-x", "x86_64-unknown-linux-gnu"), ("desktop-exits-direct", "x86_64-unknown-freebsd")] {
+        let smoke = DesktopSmoke::new(name, target);
+        smoke.fails("receipt demo-app; sleep 0.3; exit 1", "60", "exited right after it was ready");
+        smoke.fails("receipt demo-app; sleep 0.3; exit 0", "60", "exited right after it was ready");
+        smoke.passes("receipt demo-app; exec sleep 100");
+    }
+}
+
+/// The app gets TERM and the time to act on it, and KILL if it doesn't listen.
+#[cfg(unix)]
+#[test]
+fn smoke_lets_the_app_tidy_up_before_it_is_killed() {
+    let smoke = DesktopSmoke::new("desktop-stop", "x86_64-unknown-linux-gnu");
+    let tidied = smoke.root.join("tidied");
+    let body = format!("trap 'sleep 0.3; echo > \"{}\"; exit' TERM\nreceipt demo-app; while :; do sleep 0.1; done", tidied.display());
+    smoke.passes(&body);
+    assert!(tidied.exists());
+    smoke.passes("trap '' TERM; receipt demo-app; while :; do sleep 1; done");
+}
+
+/// An app for macOS: a signed `.app` with its Info.plist in a zip, launched from there. macOS only, as `codesign` is.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_mac_app_is_bundled_signed_and_launched() {
+    let root = tool("desktop-mac", "0.4.0", "0.3.0");
+    let names = ["--label", "0.4.0-rc.1", "--target", "aarch64-apple-darwin", "--prefix", "demo-app"];
+    let app = ["--app", "Demo", "--bundle-id", "com.example.demo"];
+    let name = "demo-app-0.4.0-rc.1-aarch64-apple-darwin";
+    let package = |binary: &str| {
+        let own = ["package", "--binary", binary, "--version", "0.4.0-rc.1", "--min-macos", "12.0", "--file", "README.md"];
+        assert_eq!(release_plan(&root, &[&own[..], &names, &app].concat()), (Some(0), format!("archive=dist/{name}.zip\n")));
+        write_sums(&root.join("dist"), &format!("{name}.zip"));
+    };
+    let ok = |tool: &str, args: &[&str]| {
+        let out = Command::new(tool).args(args).current_dir(&root).output().expect(tool);
+        assert!(out.status.success(), "{tool} {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    // A real executable: the bundle's signature and Info.plist hold after the way through the zip.
+    package(env!("CARGO_BIN_EXE_release-plan"));
+    ok("ditto", &["-x", "-k", &format!("dist/{name}.zip"), "out"]);
+    let bundle = format!("out/{name}/Demo.app");
+    assert!(root.join("out").join(name).join("README.md").is_file());
+    ok("codesign", &["--verify", "--strict", &bundle]);
+    let plist = |key: &str| ok("plutil", &["-extract", key, "raw", &format!("{bundle}/Contents/Info.plist")]);
+    assert_eq!(plist("CFBundleIdentifier"), "com.example.demo");
+    assert_eq!((plist("CFBundleShortVersionString"), plist("LSMinimumSystemVersion")), ("0.4.0".into(), "12.0".into()));
+
+    // A file by the bundle's name has no place beside it.
+    std::fs::write(root.join("Demo.app"), "").expect("write");
+    let own = ["package", "--binary", "README.md", "--version", "0.4.0", "--file", "Demo.app"];
+    assert_eq!(release_plan(&root, &[&own[..], &names, &app].concat()).0, Some(2));
+
+    // The receipt has to be the launched process's own.
+    let smoke = |body: &str, timeout: &str| {
+        std::fs::write(root.join("app"), format!("#!/bin/sh\n{RECEIPT}{body}\n")).expect("write");
+        ok("chmod", &["755", "app"]);
+        package("app");
+        release_plan(&root, &[&["smoke", "--timeout", timeout][..], &names, &app].concat())
+    };
+    assert_eq!(
+        smoke("receipt com.example.demo; exec sleep 100", "60"),
+        (Some(0), format!("smoke OK: {name}.zip was ready after 412 ms\n"))
+    );
+    assert_eq!(
+        smoke(
+            r#"echo '{"pid":1,"bundle_id":"com.example.demo","ready_ms":1}' > "$RUNE_READY_DIR/com.example.demo.1"; exec sleep 100"#,
+            "1"
+        ),
+        (Some(2), String::new())
+    );
+}
+
+/// Stopping `smoke` stops the app too, though it is in a process group of its own.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_smoke_stops_the_app() {
+    let smoke = DesktopSmoke::new("desktop-interrupt", "x86_64-unknown-linux-gnu");
+    // The app stops the smoke test that waits for it, whose PID the stand-in for xvfb-run has as its parent.
+    smoke.script("bin/xvfb-run", "shift\nSMOKE=$PPID \"$@\"\n");
+    smoke.fails("kill -TERM $SMOKE; exec sleep 100", "60", "interrupted");
+    smoke.fails("kill -HUP $SMOKE; exec sleep 100", "60", "interrupted");
+}
+
 /// `release` opens the release pull request: guard first, then the version, the changelog and the branch, against
 /// a real origin and a fake gh.
 #[cfg(unix)]

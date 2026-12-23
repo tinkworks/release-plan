@@ -19,6 +19,7 @@ Decides what a push, tag or pull request would release, before anything builds.
 - `src/tag.rs`: how release tags are named (`--tag-format`, `v{version}` by default): a version's tag, a tag's
   version, and the refusal when there are tags and none is in the format. No git.
 - `src/package.rs` (only with `cli`): the release archives' names and contents. No files.
+- `src/desktop.rs` (only with `cli`): a Rune desktop app's macOS bundle, and the receipt that says it is ready. No files.
 - `src/brew.rs`, `src/binstall.rs`, `src/preflight.rs`, `src/notes.rs`, `src/init.rs`, `src/release.rs` (only with
   `cli`): the Homebrew formula, the binstall metadata check, the release setup check, the release notes text, the
   one-time setup, the release pull request's guard and body, and the release archives' names. No I/O;
