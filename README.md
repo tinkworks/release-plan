@@ -34,6 +34,20 @@ release-plan check desktop/Cargo.toml                       # do all the version
 
 The version is `workspace.package.version` in the root `Cargo.toml`, or `package.version`.
 
+Only that version is judged. In a workspace whose members have versions of their own (`version = "0.91.0"`, not
+`version.workspace = true`), `tag`, `push`, `pr` and `manual` name those that differ from it in a note on stderr, after
+a decision. The output, the decision and the exit code stay the same:
+
+```console
+note: only the root's version, 0.62.0, was judged; 2 workspace members have versions of their own: gix 0.91.0, internal-tools 0.0.0 (publish = false)
+```
+
+The members are found as Cargo finds them: the root package, `[workspace] members` and its globs (`*`, `?`, `[a-z]`,
+`[!a]` in one part of a path), and the path dependencies inside the workspace, less what an `exclude` path covers and
+no `members` entry names outright. A member without a version can't be published and isn't named. When the members
+can't be read (a manifest that can't be parsed, a named member without one, a `**` glob, more than 10,000 members), the
+note says so instead, and the decision still stands.
+
 | Event | `release` | `dry-run` | `skip` |
 | --- | --- | --- | --- |
 | Push | The version went up, or with `--untagged` stayed the same, and has no tag | | Its tag exists, or without `--untagged` it didn't change |
@@ -96,7 +110,9 @@ release or is on a release branch, then needs an entry for the version: a headin
 version (`## [1.2.0] - 2026-12-12`, `# 1.2.0`, `### v1.2.0`; `1.2.0-rc.1` is another version, `## [Unreleased]` is none)
 with something under it before the next release's heading or a heading with fewer `#`. Only the package's own name may
 come first (`## mdBook 0.5.4`). Blank lines, other headings, link definitions, HTML comments and `---` aren't
-something. A `skip`, or a `dry-run` only because of a `--build-path`, needs none, but the file must still be readable.
+something. A heading for the version with nothing under it, such as `## 1.1.0` right above `## 1.0.0`, is refused as an
+empty section, not a missing one. A `skip`, or a `dry-run` only because of a `--build-path`, needs none, but the file
+must still be readable.
 It isn't part of `check`, which runs on every pull request, including before a version's first release.
 
 `check` compares the exact versions the workspace pins its own crates to (`[workspace.dependencies]` with a `path` and a

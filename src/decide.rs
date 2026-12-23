@@ -195,9 +195,12 @@ pub fn decide_with(version: &Version, event: &Event, changelog: Option<&Changelo
     // A release can't be fixed forward, and a pull request that releases is the last place to say so before main.
     if let Some(c) = changelog
         && releases
-        && !changelog::has_entry(c.text, version, c.package)
     {
-        return Err(Error(format!("{} has no entry for {version}", c.name)));
+        match changelog::coverage(c.text, version, c.package) {
+            changelog::Coverage::Entry => {}
+            changelog::Coverage::Empty => return Err(Error(format!("{} has a section for {version}, but it is empty", c.name))),
+            changelog::Coverage::Missing => return Err(Error(format!("{} has no entry for {version}", c.name))),
+        }
     }
     Ok(Decision { mode, why, version: version.clone(), tag: format.name(version) })
 }
@@ -483,5 +486,22 @@ mod tests {
         let down = Event::Push { before: Some(v("1.2.0")), tagged: Some(false), policy: Policy::Raised };
         let err = decide(&v("1.1.0"), &down, Some(&changelog)).unwrap_err();
         assert!(err.to_string().contains("went down"), "{err}");
+    }
+
+    /// #110: a heading for the version with nothing under it is there, but empty.
+    #[test]
+    fn regression_110_an_empty_section_is_not_a_missing_one() {
+        let refused = |text: &str| {
+            let changelog = Changelog { name: "CHANGELOG.md", text, package: None };
+            decide(&v("1.1.0"), &Event::Tag { name: "v1.1.0".into() }, Some(&changelog)).unwrap_err().to_string()
+        };
+        let empty = "CHANGELOG.md has a section for 1.1.0, but it is empty";
+        assert_eq!(refused("## 1.1.0\n## 1.0.0\n- First.\n"), empty);
+        assert_eq!(refused("## 1.1.0\n\n### Fixed\n\n## 1.0.0\n- First.\n"), empty, "only a subheading");
+        assert_eq!(refused("## 1.1.0\n"), empty, "the last section");
+        let missing = "CHANGELOG.md has no entry for 1.1.0";
+        assert_eq!(refused("## 1.0.0\n- First.\n"), missing);
+        assert_eq!(refused("```\n## 1.1.0\n- Template.\n```\n"), missing, "a heading in a fence is none");
+        assert_eq!(refused("## 1.1.0-rc.1\n- Candidate.\n"), missing, "another version's section");
     }
 }

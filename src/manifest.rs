@@ -16,7 +16,7 @@ const MAX_BYTES: usize = 1 << 20;
 const MAX_VERSION: usize = 255;
 const MAX_DEPTH: usize = 32;
 
-fn parse(text: &str) -> Result<Table, Error> {
+pub(crate) fn parse(text: &str) -> Result<Table, Error> {
     parse_at_most(text, MAX_BYTES)
 }
 
@@ -150,10 +150,15 @@ pub fn find_version(text: &str) -> Result<Option<Version>, Error> {
     };
     // Also `version.workspace = true` with no workspace version here: there is one, somewhere else.
     let text = version.as_str().ok_or_else(|| Error("the version isn't written out".into()))?;
+    parse_version(text).map(Some)
+}
+
+/// A version as a manifest writes it, at most `MAX_VERSION` bytes.
+pub(crate) fn parse_version(text: &str) -> Result<Version, Error> {
     if text.len() > MAX_VERSION {
         return Err(Error(format!("the version has {} bytes, and at most {MAX_VERSION} are read", text.len())));
     }
-    Version::parse(text).map(Some).map_err(|e| Error(format!("version `{text}`: {e}")))
+    Version::parse(text).map_err(|e| Error(format!("version `{text}`: {e}")))
 }
 
 /// `package.name`; a workspace on its own has none.

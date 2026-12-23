@@ -2,13 +2,37 @@
 
 use semver::Version;
 
+/// Whether [`coverage`] finds an entry.
+#[cfg(test)]
+pub(crate) fn has_entry(text: &str, version: &Version, name: Option<&str>) -> bool {
+    coverage(text, version, name) == Coverage::Entry
+}
+
+/// How a changelog covers a version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Coverage {
+    /// It has an entry.
+    Entry,
+    /// It has a heading for the version, a section, but no line of substance under it, nor under any other.
+    Empty,
+    /// It has no heading for the version.
+    Missing,
+}
+
+/// Whether the changelog has an entry for `version`, only empty sections for it, or neither.
+///
 /// An entry is a heading of any level for exactly `version`, then a line of substance before the
 /// next heading that has fewer `#`, or the same number and a number such as `1.1` or `Unreleased`, or is
 /// for a version. Some tools write `# 1.2.0` above `## 1.1.9`, and `### Fixed` right under `### 1.1.8`.
 /// Fenced code and comments hold no headings.
 /// `name` is the package's, which may come before the version.
-pub(crate) fn has_entry(text: &str, version: &Version, name: Option<&str>) -> bool {
-    entries(text, Target::Version(version), name).iter().any(Entry::has_substance)
+pub(crate) fn coverage(text: &str, version: &Version, name: Option<&str>) -> Coverage {
+    let found = entries(text, Target::Version(version), name);
+    match found.iter().any(Entry::has_substance) {
+        true => Coverage::Entry,
+        false if found.is_empty() => Coverage::Missing,
+        false => Coverage::Empty,
+    }
 }
 
 /// A line of the text: what it says, without its line break or, first, a byte order mark, and where it is in the
@@ -122,7 +146,7 @@ impl Entry<'_> {
     }
 }
 
-/// The entries for `target`, in order: each from its heading to the next heading that ends it, as [`has_entry`]
+/// The entries for `target`, in order: each from its heading to the next heading that ends it, as [`coverage`]
 /// says.
 pub(crate) fn entries<'a>(text: &'a str, target: Target<'_>, name: Option<&str>) -> Vec<Entry<'a>> {
     let mut found: Vec<Entry> = Vec::new();

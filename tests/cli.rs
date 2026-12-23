@@ -2598,3 +2598,86 @@ fn gather_reads_the_tags_in_the_format() {
     assert_eq!(run(&pick).1.lines().last(), Some("highest=none"));
     assert_eq!(run(&["gather", "tag", "--version", "1.0.0"]).1, "tag-run=none\n");
 }
+
+/// #110: only the root's version is decided. Members with their own are named on stderr; the output and the exit code
+/// stay as they were.
+#[test]
+fn regression_110_members_with_their_own_versions_are_named_not_judged() {
+    let root = repo("members");
+    let write = |path: &str, text: &str| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, text).expect("write");
+    };
+    let decided = "mode=release\nwhy=the version went from 1.0.0 to 1.1.0\nversion=1.1.0\ntag=v1.1.0\nprerelease=false\n";
+    let push = ["push", "--before", "HEAD^"];
+    assert_eq!(release_plan_err(&root, &push), (Some(0), decided.into(), String::new()), "a single crate");
+
+    write(
+        "Cargo.toml",
+        "[workspace]\nmembers = ['crates/*']\nexclude = ['crates/old']\n[workspace.package]\nversion = '1.1.0'\n\
+         [package]\nname = 'tool'\nversion.workspace = true\n[dependencies]\nhelper = { path = 'helper' }\n",
+    );
+    write("crates/gix/Cargo.toml", "[package]\nname = 'gix'\nversion = '0.91.0'\n");
+    write("crates/same/Cargo.toml", "[package]\nname = 'same'\nversion.workspace = true\n");
+    write("crates/tests/Cargo.toml", "[package]\nname = 'tests'\nversion = '0.0.1'\npublish = false\n");
+    write("crates/old/Cargo.toml", "[package]\nname = 'old'\nversion = '0.1.0'\n");
+    write("helper/Cargo.toml", "[package]\nname = 'helper'\nversion = '2.0.0'\n");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "workspace"]);
+    let note = "note: only the root's version, 1.1.0, was judged; 3 workspace members have versions of their own: gix 0.91.0, \
+                tests 0.0.1 (publish = false), helper 2.0.0\n";
+    assert_eq!(release_plan_err(&root, &["push", "--before", "HEAD~2"]), (Some(0), decided.into(), note.into()));
+    for args in [&["pr", "--branch", "fix", "--base", "HEAD~2"][..], &["tag", "v1.1.0"], &["manual"]] {
+        let (code, out, err) = release_plan_err(&root, args);
+        assert_eq!((code, err.as_str()), (Some(0), note), "{args:?}: {out}");
+    }
+    // A member that can't be read leaves the decision as it was, and says it couldn't tell.
+    write("crates/gix/Cargo.toml", "[package]\nname = 'gix'\nversion = '0.91'\n");
+    let (code, out, err) = release_plan_err(&root, &["push", "--before", "HEAD~2"]);
+    assert_eq!((code, out.as_str()), (Some(0), decided));
+    assert!(
+        err.starts_with("note: can't tell which workspace members have versions of their own: crates/gix/Cargo.toml: version `0.91`"),
+        "{err}"
+    );
+    // One line each, whatever a member holds: a workflow reads a line that starts with `::` as a command.
+    for text in ["[package]\nname = \"a\\n::error::b\"\nversion = '0.91.0'\n", "::error::b"] {
+        write("crates/gix/Cargo.toml", text);
+        let (code, out, err) = release_plan_err(&root, &["push", "--before", "HEAD~2"]);
+        assert_eq!((code, out.as_str(), err.lines().count()), (Some(0), decided, 1), "{err}");
+    }
+    // No note when the decision fails: the error is what a workflow shows.
+    let (code, out, err) = release_plan_err(&root, &["tag", "v9.9.9"]);
+    assert_eq!((code, out.as_str(), err.as_str()), (Some(2), "", "release-plan: tag v9.9.9 doesn't match the version, 1.1.0\n"));
+}
+
+/// #110: a section with nothing under it is there, but empty.
+#[test]
+fn regression_110_an_empty_changelog_section_is_not_a_missing_one() {
+    let root = repo("empty-section");
+    let tag = ["tag", "v1.1.0", "--changelog", "CHANGELOG.md"];
+    std::fs::write(root.join("CHANGELOG.md"), "## 1.1.0\n## 1.0.0\n- First.\n").expect("write");
+    let empty = "release-plan: CHANGELOG.md has a section for 1.1.0, but it is empty\n";
+    assert_eq!(release_plan_err(&root, &tag), (Some(2), String::new(), empty.into()));
+    std::fs::write(root.join("CHANGELOG.md"), "## 1.0.0\n- First.\n").expect("write");
+    let missing = "release-plan: CHANGELOG.md has no entry for 1.1.0\n";
+    assert_eq!(release_plan_err(&root, &tag), (Some(2), String::new(), missing.into()));
+}
+
+/// #110: `*/*/...` through two links to `.` doubles the paths with each star. The run ends, and the decision stands.
+#[cfg(unix)]
+#[test]
+fn regression_110_globs_through_links_end() {
+    let root = repo("member-links");
+    // 20 stars, not more, so that a run without the limit ends too.
+    let members = ["*"; 20].join("/");
+    let manifest = format!("[workspace]\nmembers = ['{members}']\n[workspace.package]\nversion = '1.1.0'\n");
+    std::fs::write(root.join("Cargo.toml"), manifest).expect("write");
+    for link in ["l1", "l2"] {
+        std::os::unix::fs::symlink(".", root.join(link)).expect("symlink");
+    }
+    let (code, out, err) = release_plan_err(&root, &["push", "--before", "HEAD^"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.starts_with("mode=release\n"), "{out}");
+    assert_eq!(err, "note: can't tell which workspace members have versions of their own: more than 10000 members\n");
+}
