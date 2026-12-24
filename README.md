@@ -476,6 +476,8 @@ bytes is an error, for the command too. The TOML parser alone can run out of sta
 ## Limits
 
 - It decides and publishes nothing.
+- [Tried on five public repositories](docs/trial.md) says where it fits, and where not: `push` takes every raised version
+  for a release, also one raised to open the next version's development.
 
 ## License
 
