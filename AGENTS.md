@@ -60,9 +60,9 @@ A wrong release can't be fixed forward. If a fact is missing, exit 2 and say whi
 cargo fmt --check && cargo lint && cargo t
 ```
 
-CI also runs the example in the library's docs (`cargo test --doc`), `cargo semver-checks` on a version that isn't
-released yet, `cargo deny`, `lock-rules`, `repo-rules` (its rules are in `repo-rules.toml`), `cargo shear`,
-actionlint, zizmor, shellcheck and typos. `ci` is the one check to require.
+CI also runs the example in the library's docs (`cargo test --doc`), `cargo doc` with warnings denied, `cargo
+semver-checks` on a version that isn't released yet, `cargo deny`, `lock-rules`, `repo-rules` (its rules are in
+`repo-rules.toml`), `cargo shear`, actionlint, zizmor, shellcheck and typos. `ci` is the one check to require.
 
 ## Releasing
 

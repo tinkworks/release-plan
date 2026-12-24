@@ -118,6 +118,11 @@ jobs:
         env:
           # rustc's own warnings fail here, so that this doesn't hang on clippy.
           CARGO_BUILD_WARNINGS: deny
+      # docs.rs builds with warnings allowed, so a broken or ambiguous link would only show there.
+      - if: ${{ !inputs.test }}
+        run: cargo doc --lib --no-deps --locked --profile ci
+        env:
+          RUSTDOCFLAGS: -D warnings
       # A version that isn't released yet must say what it does to the library's users: on a release's pull request, and
       # again before it is published. The step above fetched the tags.
       - name: Find the release to compare the library with
