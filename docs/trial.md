@@ -15,7 +15,8 @@ local clones: nothing was pushed to or opened on those repositories, and none of
 ## Results
 
 For each release tag, the replay checks out the commit that set the version, with only the tags older than it, and
-compares it with its first parent. gitoxide counts twice, for its root and for `gix`: 120 releases in all.
+compares it with its first parent. gitoxide counts twice, for its root and for `gix`: 120 releases in all. A tag whose
+manifest names another package is left out: gitoxide's `v0.2.0` is a release of imara-diff, whose history it took in.
 
 | | fd | bat | rustls | gitoxide | gix | nushell |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -26,7 +27,7 @@ compares it with its first parent. gitoxide counts twice, for its root and for `
 | `push --changelog CHANGELOG.md` finds the entry | 18 | 16 | not run | 4 | 3 | not run |
 | `scope` says `only=true` | 5 | 5 | 0 | 2 | 0 | 0 |
 | Versions raised without a tag: `push` says `release` | 0 | 0 | 1 | 0 | 2 | 13 |
-| Other changes to the manifest: `push` says `skip` | 196 | 276 | 22 | 47 | 80 | 257 |
+| Other changes to the manifest: `push` says `skip` | 196 | 276 | 22 | 51 | 80 | 257 |
 
 No command crashed. The median of 11 runs of `push`, `pr` and `scope` in each repository was 0.05 to 0.19 s, and the
 slowest run 0.49 s (`push` in gitoxide).

@@ -4,20 +4,25 @@
 #
 #   scripts/replay.sh <clone> <root> <tag format> <new directory> [<releases>] [<changelog, from the root>]
 #
-# For each of the last releases (tags in the format, by date), the commit that set its version is checked out with only
-# the tags older than that commit. There `push`, `pr` and `scope` compare it with its first parent, and `push` asks for
-# the changelog's entry too. Then `tag` and `push` run at the tagged commit with every tag. Last, `push` judges the
-# default branch's other changes to the manifest since the oldest of those releases.
+# A release is a tag in the format whose manifest names the default branch's package; the last ones are the newest by
+# date. For each, the commit that set its version is checked out with only the tags older than that commit. There
+# `push`, `pr` and `scope` compare it with its first parent, and `push` asks for the changelog's entry too. Then `tag`
+# and `push` run at the tagged commit with every tag. Last, `push` judges the default branch's other changes to the
+# manifest since the oldest of those releases.
 # RELEASE_PLAN names the binary, `release-plan` by default.
 set -euo pipefail
 
-clone=$1 root=$2 format=$3 work=$4 count=${5:-20} changelog=${6:-}
+# The paths are made absolute: the script works in the second clone from here on.
+absolute() { (unset CDPATH && cd -- "$1" && pwd); }
+clone=$(absolute "$1") root=$2 format=$3 work=$4 count=${5:-20} changelog=${6:-}
 rp=${RELEASE_PLAN:-release-plan}
+case $rp in */*) rp=$(absolute "$(dirname -- "$rp")")/${rp##*/} ;; esac
 export GIT_LFS_SKIP_SMUDGE=1 GIT_CONFIG_GLOBAL=/dev/null
 manifest=Cargo.toml
 [ "$root" = . ] || manifest=$root/Cargo.toml
 
-mkdir "$work" # Refuses a directory that is already there.
+mkdir -- "$work" # Refuses a directory that is already there.
+work=$(absolute "$work")
 git clone --quiet --shared --no-checkout "$clone" "$work/repo"
 cd "$work/repo"
 # The tags are deleted and put back below, so they are kept here: name, object, date.
@@ -27,6 +32,12 @@ git for-each-ref --sort=-creatordate --format='%(refname) %(objectname) %(creato
 version_at() {
   { git show "$1:$manifest" 2>/dev/null || true; } |
     awk -F'"' '/^\[/ { on = ($0 ~ /^\[(workspace\.)?package\]/) } on && /^version *= *"/ { print $2; exit }'
+}
+
+# The package a commit's manifest names.
+name_at() {
+  { git show "$1:$manifest" 2>/dev/null || true; } |
+    awk -F'"' '/^\[/ { on = ($0 == "[package]") } on && /^name *= *"/ { print $2; exit }'
 }
 
 # tags_before <seconds>: only the tags older than that. 0 is every tag.
@@ -48,6 +59,8 @@ answer() {
 
 prefix=${format%%\{version\}*} suffix=${format#*\{version\}}
 printf 'tag\tcommit\tfrom\tpush\tpr\tscope\tpush --changelog\ttag at the tag\tpush at the tag\n'
+head=$(git -C "$clone" rev-parse HEAD)
+package=$(name_at "$head")
 seen=0
 while read -r ref _ _ && [ "$seen" -lt "$count" ]; do
   tag=${ref#refs/tags/}
@@ -55,6 +68,12 @@ while read -r ref _ _ && [ "$seen" -lt "$count" ]; do
   version=${version%"$suffix"}
   [ "$prefix$version$suffix" = "$tag" ] || continue
   [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] || continue
+  # A repository can hold another project's history and tags, as gitoxide has imara-diff's v0.2.0.
+  tagged=$(name_at "$ref")
+  if [ "$tagged" != "$package" ]; then
+    printf '%s: left out, its manifest names "%s", not "%s"\n' "$tag" "$tagged" "$package" >&2
+    continue
+  fi
   seen=$((seen + 1))
   # The newest commit on the tag's first-parent line that set the version.
   set_by=
@@ -87,7 +106,6 @@ done <"$work/tags"
 
 # The other way round: versions the default branch had since the oldest of those releases, and never got a tag.
 git for-each-ref --format='%(refname:lstrip=2)' refs/tags >"$work/names"
-head=$(git --git-dir="$clone" rev-parse HEAD)
 same=0 skipped=0
 for c in $(git rev-list --first-parent --since="$(git show --no-patch --format=%cI "${set_by:-$head}")" "$head" -- "$manifest"); do
   new=$(version_at "$c") old=$(version_at "$c^1")
