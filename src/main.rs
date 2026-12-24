@@ -285,7 +285,8 @@ enum Cmd {
         #[command(flatten)]
         tag_format: TagFormatArg,
     },
-    /// Whether the diff between two revisions only moves versions, as the bump after a release does.
+    /// Whether the diff between two revisions only moves versions, as the bump after a release does. It judges the
+    /// package or workspace at the top of the repository, and refuses a `--root` below it.
     Scope {
         #[arg(long)]
         base: String,
@@ -2567,6 +2568,14 @@ fn read_if_there(path: &Path) -> anyhow::Result<Option<String>> {
 /// Prints whether the diff from `base` to `head` only moves versions, `binary.json` changing only to the copy at
 /// `binary_json`, a `<rev>:<path>`.
 fn only_versions(root: &Path, base: &str, head: &str, binary_json: Option<&str>) -> anyhow::Result<ExitCode> {
+    // The paths it judges are the top's: below it, the answer would be about another package.
+    let below = git(root, &["rev-parse", "--show-prefix"])?;
+    let below = below.trim_end_matches('\n');
+    ensure!(
+        below.is_empty(),
+        "`scope` judges only the package at the top of the repository, and --root is below it, in {}",
+        below.escape_debug()
+    );
     // Read whether or not the diff needs it, so a copy that isn't there is never hidden.
     let binary_json = match binary_json {
         Some(spec) => {

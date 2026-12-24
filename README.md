@@ -309,7 +309,8 @@ release-plan scope --base HEAD^1 --head HEAD --binary-json v0.4.0:binary.json
 ```
 
 The bump pull request is judged by its own diff, so a red `main` can't hold the lock. It is only a bump when every
-change is one of these, paths from the top of the repository:
+change is one of these, paths from the top of the repository. Only the package or workspace there is judged: with
+`--root` below the top it is refused (exit 2).
 
 - `Cargo.toml`: `package.version` or `workspace.package.version` goes up to an X.Y.Z version, and every internal path
   dependency's `version` in `[workspace.dependencies]` goes up with it to that version, keeping its exact `=` style.
