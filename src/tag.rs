@@ -166,6 +166,114 @@ impl fmt::Display for TagFormat {
     }
 }
 
+/// How the tags of a workspace's crates are named: `{name}-v{version}` by default, as `gix-v0.91.0`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrateTagFormat(String);
+
+/// The placeholder for the crate's name.
+const NAME: &str = "{name}";
+
+impl Default for CrateTagFormat {
+    /// `{name}-v{version}`.
+    fn default() -> Self {
+        CrateTagFormat(format!("{NAME}-v{PLACEHOLDER}"))
+    }
+}
+
+impl CrateTagFormat {
+    /// Reads a format: `{name}` once, then `{version}` once with something between them that doesn't end in a digit, so
+    /// that a tag is never two crates'. The rest is as in [`TagFormat::parse`].
+    ///
+    /// # Errors
+    ///
+    /// When it isn't so.
+    pub fn parse(text: &str) -> Result<CrateTagFormat, Error> {
+        let bad = |why: &str| Error(format!("the crate tag format `{}` {why}", text.escape_debug()));
+        let Some((_, rest)) = text.split_once(NAME) else {
+            return Err(bad("has no `{name}`, where the crate's name goes"));
+        };
+        if rest.contains(NAME) {
+            return Err(bad("has `{name}` more than once"));
+        }
+        let Some((between, _)) = rest.split_once(PLACEHOLDER) else {
+            return Err(bad("has no `{version}` after `{name}`"));
+        };
+        if between.is_empty() || between.ends_with(|c: char| c.is_ascii_digit()) {
+            return Err(bad("needs something other than a digit right before `{version}`, or two crates could share a tag"));
+        }
+        let format = CrateTagFormat(text.to_owned());
+        format.of("a")?;
+        Ok(format)
+    }
+
+    /// The tag format of the crate `name`.
+    ///
+    /// # Errors
+    ///
+    /// When git would refuse the tags with that name in them.
+    pub fn of(&self, name: &str) -> Result<TagFormat, Error> {
+        TagFormat::parse(&self.0.replacen(NAME, name, 1))
+    }
+
+    /// Whether `version` of the crate `name` has its tag among `tags`, every tag's name. That the other tags aren't in
+    /// the format is no error by itself: a crate has none before its first release.
+    ///
+    /// # Errors
+    ///
+    /// When it has no tag, but one that reads as the crate's under another format (`gix/0.91.0`, `gix@v0.91.0`) names
+    /// the version, or names any version while no tag is in this format.
+    pub fn tagged<'a>(&self, name: &str, version: &Version, tags: impl IntoIterator<Item = &'a str>) -> Result<bool, Error> {
+        let format = self.of(name)?;
+        let own = format.name(version);
+        let (mut any, mut other, mut same) = (false, None, None);
+        for tag in tags {
+            if tag == own {
+                return Ok(true);
+            }
+            if format.version(tag).is_some() {
+                any = true;
+            } else if let Some(named) = named_otherwise(name, tag) {
+                other = Some(tag);
+                if named == *version {
+                    same = Some(tag);
+                }
+            }
+        }
+        match same.or(other.filter(|_| !any)) {
+            Some(other) => Err(Error(format!(
+                "there is no tag `{own}` here, but `{}` looks like {name}'s too: is the crate tag format `{self}` right?",
+                other.escape_debug()
+            ))),
+            None => Ok(false),
+        }
+    }
+}
+
+/// The version `tag` names when it reads as the crate `name`'s in some format: the name after the start or a `/`, one of
+/// `-`, `_`, `/` and `@`, and the version with or without a `v`.
+fn named_otherwise(name: &str, tag: &str) -> Option<Version> {
+    let starts = std::iter::once(0).chain(tag.match_indices('/').map(|(i, _)| i + 1));
+    starts.into_iter().find_map(|start| {
+        let version = tag[start..].strip_prefix(name)?.strip_prefix(['-', '_', '/', '@'])?;
+        Version::parse(version.strip_prefix('v').unwrap_or(version)).ok()
+    })
+}
+
+impl FromStr for CrateTagFormat {
+    type Err = Error;
+
+    fn from_str(text: &str) -> Result<CrateTagFormat, Error> {
+        CrateTagFormat::parse(text)
+    }
+}
+
+/// The format as it is written, `{name}-v{version}`.
+impl fmt::Display for CrateTagFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Why git refuses `refs/tags/<name>`, as `git check-ref-format` does, and a leading `-` that a command would read as
 /// an option; `None` when it doesn't.
 #[expect(clippy::case_sensitive_file_extension_comparisons, reason = "git refuses a part ending in `.lock`, not `.LOCK`")]
@@ -322,5 +430,50 @@ mod tests {
         // Another crate's tag in a monorepo is not this one's.
         assert!(!format("a-v{version}").tagged(&v("1.5.0"), ["a-v1.4.0", "b-v1.5.0"]).unwrap());
         assert!(TagFormat::default().tagged(&v("1.5.0"), ["v1.5.0", "1.5.0"]).unwrap(), "its own tag wins");
+    }
+
+    #[test]
+    fn a_crates_tag_has_its_name() {
+        let default = CrateTagFormat::default();
+        assert_eq!(default, CrateTagFormat::parse("{name}-v{version}").unwrap());
+        assert_eq!(default.of("gix").unwrap().name(&v("0.91.0")), "gix-v0.91.0");
+        assert_eq!(CrateTagFormat::parse("rel/{name}/{version}").unwrap().of("a_b").unwrap().name(&v("1.0.0")), "rel/a_b/1.0.0");
+        assert_eq!(default.of("gix").unwrap().version("gix-macros-v0.1.0"), None, "another crate's");
+        for (bad, why) in [
+            ("v{version}", "has no `{name}`"),
+            ("{name}-{name}-{version}", "`{name}` more than once"),
+            ("{name}", "no `{version}` after"),
+            ("{version}-{name}", "no `{version}` after"),
+            ("{name}{version}", "a digit right before"),
+            ("{name}-1{version}", "a digit right before"),
+            ("{name}-{version}-{version}", "`{version}` more than once"),
+            ("{name}-{x}{version}", "a brace"),
+            ("{name} {version}", "a space"),
+            ("-{name}-{version}", "starts with `-`"),
+        ] {
+            let err = CrateTagFormat::parse(bad).unwrap_err().to_string();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_crates_first_release_needs_no_tag_but_another_formats_tag_is_refused() {
+        let tagged = |tags: &[&str]| CrateTagFormat::default().tagged("gix", &v("0.91.0"), tags.iter().copied()).map_err(|e| e.to_string());
+        assert_eq!(tagged(&["gix-v0.91.0"]), Ok(true));
+        assert_eq!(tagged(&["gix-v0.91.0", "gix/0.91.0"]), Ok(true), "its own tag wins");
+        assert_eq!(tagged(&["gix-v0.90.0"]), Ok(false));
+        assert_eq!(tagged(&[]), Ok(false));
+        // The root's tags, another crate's, and ones that name no version say nothing about this crate.
+        assert_eq!(tagged(&["v0.91.0", "0.91.0", "gix-hash-v0.91.0", "my-gix-v0.91.0", "gix-next", "gix0.91.0"]), Ok(false));
+        for other in ["gix/0.91.0", "gix@0.91.0", "gix-0.91.0", "gix_v0.91.0", "rel/gix/v0.91.0"] {
+            assert!(tagged(&[other]).is_err(), "{other}");
+            assert!(tagged(&["gix-v0.90.0", other]).is_err(), "{other}: this version, in the format it had before");
+        }
+        let err = tagged(&["gix/0.90.0"]).unwrap_err();
+        assert_eq!(
+            err,
+            "there is no tag `gix-v0.91.0` here, but `gix/0.90.0` looks like gix's too: is the crate tag format `{name}-v{version}` right?"
+        );
+        assert_eq!(tagged(&["gix/0.89.0", "gix-v0.90.0"]), Ok(false), "the format changed since");
     }
 }

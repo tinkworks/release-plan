@@ -1,8 +1,9 @@
 //! Decides what a push, tag or pull request would release, before anything builds.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
@@ -10,8 +11,8 @@ use clap::{Parser, Subcommand};
 use semver::Version;
 
 use release_plan::{
-    Changelog, Event, Policy, TagFormat, advance, apicommit, binstall, brew, bump, decide_with, desktop, fragments, gather, init, license,
-    lock, manifest, members, notes, package, pick, preflight, publish, release, scope,
+    Changelog, CrateTagFormat, Event, Policy, TagFormat, advance, apicommit, binstall, brew, bump, crates, decide_with, desktop, fragments,
+    gather, init, license, lock, manifest, members, notes, package, pick, preflight, publish, release, scope,
 };
 
 #[derive(Parser)]
@@ -172,6 +173,8 @@ enum Cmd {
         tag_format: TagFormatArg,
         #[command(flatten)]
         changelog: ChangelogArg,
+        #[command(flatten)]
+        per_crate: PerCrateArgs,
     },
     /// A pull request: rehearse the release if it is one, if merging it would release, or if it changes how releases are built.
     Pr {
@@ -194,6 +197,8 @@ enum Cmd {
         tag_format: TagFormatArg,
         #[command(flatten)]
         changelog: ChangelogArg,
+        #[command(flatten)]
+        per_crate: PerCrateArgs,
     },
     /// The workflow was started by hand: rehearse, whatever the version and the tags are.
     Manual {
@@ -573,6 +578,18 @@ struct TagFormatArg {
 }
 
 #[derive(clap::Args)]
+struct PerCrateArgs {
+    /// Decide for every crate of the workspace by its own version and tags, and print `mode=` and `why=` for them
+    /// together, `crates=` (a JSON list) and `matrix=` (those to release or rehearse) instead of one version.
+    #[arg(long = "per-crate", conflicts_with_all = ["on", "path"])]
+    per_crate: bool,
+    /// How the tags of the crates with a version of their own are named: `{name}` once, then `{version}` once. The
+    /// crates that take the workspace's version have the root's tag, in `--tag-format`.
+    #[arg(long = "crate-tag-format", value_name = "FORMAT", default_value = "{name}-v{version}", requires = "per_crate")]
+    crate_format: CrateTagFormat,
+}
+
+#[derive(clap::Args)]
 struct ChangelogArg {
     /// Refuse a release, or a pull request that would release, whose changelog has no entry for the version.
     #[arg(long = "changelog", value_name = "PATH")]
@@ -675,6 +692,15 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Cmd::Package(args) => run_package(root, &args),
         Cmd::Smoke(args) => run_smoke(root, &args),
+        Cmd::Push { before, tag_format, per_crate, .. } if per_crate.per_crate => {
+            decide_crates(root, &before, None, &tag_format.format, &per_crate.crate_format)
+        }
+        Cmd::Pr { branch, base, build_paths, release_prefix, tag_format, per_crate, .. } if per_crate.per_crate => {
+            let fork = fork_from(root, &base)?;
+            let build_change = build_change(root, &base, &fork, &build_paths)?;
+            let pull_request = crates::PullRequest { release: branch.starts_with(&release_prefix), build_change };
+            decide_crates(root, &fork, Some(&pull_request), &tag_format.format, &per_crate.crate_format)
+        }
         command => release_event(root, command),
     }
 }
@@ -687,35 +713,19 @@ fn release_event(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
         Cmd::Check { manifests } => return check(root, &version, &text, &manifests),
         Cmd::Manual { tag_format } => (Event::Manual, ChangelogArg { path: None }, tag_format.format),
         Cmd::Tag { name, tag_format, changelog } => (Event::Tag { name }, changelog, tag_format.format),
-        Cmd::Push { before, untagged, tag_format, changelog } => {
+        Cmd::Push { before, untagged, tag_format, changelog, per_crate: _ } => {
             let format = tag_format.format;
             ensure_all_tags(root)?;
             let policy = policy(root, &untagged, &format)?;
             let (before, tagged) = compare_with(root, &before, &version, &policy, &format)?;
             (Event::Push { before, tagged, policy }, changelog, format)
         }
-        Cmd::Pr { branch, base, build_paths, release_prefix, untagged, tag_format, changelog } => {
+        Cmd::Pr { branch, base, build_paths, release_prefix, untagged, tag_format, changelog, per_crate: _ } => {
             let format = tag_format.format;
             let policy = policy(root, &untagged, &format)?;
-            // Not the base's tip: a branch that fell behind would look as if it undid what the base gained.
-            let fork = git(root, &["merge-base", "--end-of-options", &base, "HEAD"])
-                .with_context(|| format!("can't find the merge base of `{base}` and HEAD"))?;
-            let fork = fork.trim();
-            let (before, tagged) = compare_with(root, fork, &version, &policy, &format)?;
-            let changed = git(root, &["diff", "--name-only", "--no-renames", "-z", "--end-of-options", fork, "HEAD", "--"])?;
-            let changed: Vec<&str> = changed.split_terminator('\0').collect();
-            let build_change = changed.iter().find(|p| build_paths.iter().any(|b| covers(b, p))).map(|p| (*p).to_owned());
-            // A typo would never match, and what it should rehearse would be skipped. One that changed is there.
-            let mut unknown: Vec<&str> = build_paths.iter().map(String::as_str).collect();
-            unknown.retain(|b| !changed.iter().any(|p| covers(b, p)));
-            for rev in ["HEAD", &base] {
-                drop_existing(root, rev, &mut unknown)?;
-            }
-            ensure!(
-                unknown.is_empty(),
-                "--build-path matches nothing in HEAD or `{base}`: {} (a directory ends in `/`)",
-                unknown.join(", ")
-            );
+            let fork = fork_from(root, &base)?;
+            let (before, tagged) = compare_with(root, &fork, &version, &policy, &format)?;
+            let build_change = build_change(root, &base, &fork, &build_paths)?;
             let release = branch.starts_with(&release_prefix);
             (Event::PullRequest { release, build_change, before, tagged, policy }, changelog, format)
         }
@@ -767,6 +777,165 @@ fn release_event(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
         ),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Where the checkout branched from `base`. Not the base's tip: a branch that fell behind would look as if it undid what
+/// the base gained.
+fn fork_from(root: &Path, base: &str) -> anyhow::Result<String> {
+    let fork = git(root, &["merge-base", "--end-of-options", base, "HEAD"])
+        .with_context(|| format!("can't find the merge base of `{base}` and HEAD"))?;
+    Ok(fork.trim().to_owned())
+}
+
+/// The first file changed since `fork` that a build path covers. A build path that matches nothing is an error.
+fn build_change(root: &Path, base: &str, fork: &str, build_paths: &[String]) -> anyhow::Result<Option<String>> {
+    let changed = git(root, &["diff", "--name-only", "--no-renames", "-z", "--end-of-options", fork, "HEAD", "--"])?;
+    let changed: Vec<&str> = changed.split_terminator('\0').collect();
+    let build_change = changed.iter().find(|p| build_paths.iter().any(|b| covers(b, p))).map(|p| (*p).to_owned());
+    // A typo would never match, and what it should rehearse would be skipped. One that changed is there.
+    let mut unknown: Vec<&str> = build_paths.iter().map(String::as_str).collect();
+    unknown.retain(|b| !changed.iter().any(|p| covers(b, p)));
+    for rev in ["HEAD", base] {
+        drop_existing(root, rev, &mut unknown)?;
+    }
+    ensure!(unknown.is_empty(), "--build-path matches nothing in HEAD or `{base}`: {} (a directory ends in `/`)", unknown.join(", "));
+    Ok(build_change)
+}
+
+/// `push --per-crate` and `pr --per-crate`: every crate's decision, against the commit `before`.
+fn decide_crates(
+    root: &Path,
+    before: &str,
+    pull_request: Option<&crates::PullRequest>,
+    root_format: &TagFormat,
+    crate_format: &CrateTagFormat,
+) -> anyhow::Result<ExitCode> {
+    ensure_all_tags(root)?;
+    // A crate that isn't in the checkout would be missing from the answer, and nothing would say so.
+    ensure!(
+        git(root, &["config", "--type=bool", "--get", "core.sparseCheckout"]).unwrap_or_default().trim() != "true",
+        "a sparse checkout may lack crates: check out everything first"
+    );
+    let text = read(&root.join("Cargo.toml"))?;
+    let mut listed = 0;
+    let dirs = |dir: &str| directories(&root.join(dir), &mut listed);
+    let packages = members::packages(&text, |path| read_if_there(&root.join(path)), dirs)?;
+    let manifests: Vec<String> = std::iter::once("Cargo.toml".to_owned())
+        .chain(packages.iter().filter(|p| p.publish && p.path != ".").map(members::Package::manifest))
+        .collect();
+    ensure_committed(root, &manifests)?;
+
+    let (touched, blobs) = if is_no_commit(before) {
+        (manifests.into_iter().map(|path| (path, crates::Touch::Added)).collect(), BTreeMap::new())
+    } else {
+        ensure_commit(root, before)?;
+        touched_manifests(root, before)?
+    };
+    let texts = blob_bytes(root, blobs)?;
+    let earlier = |path: &str| -> anyhow::Result<String> {
+        let bytes = texts.get(path).with_context(|| format!("{path} wasn't a file at {before}"))?;
+        String::from_utf8(bytes.clone()).ok().with_context(|| format!("{path} at {before} isn't UTF-8"))
+    };
+    let mut listed = 0;
+    let dirs = |dir: &str| if root.join(dir).is_dir() { directories(&root.join(dir), &mut listed) } else { Ok(Vec::new()) };
+    let previous = crates::previous(&packages, &touched, earlier, |path| read_if_there(&root.join(path)), dirs)?;
+    let decided = crates::decide_all(&packages, &previous, &local_tags(root)?, root_format, crate_format, pull_request)?;
+    print!("{}", crates::output(&decided));
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Every one of `manifests` has to be a file in HEAD under that very path. Git names a change by the path it has there,
+/// so one reached through a symbolic link, in a submodule or never committed would look unchanged.
+fn ensure_committed(root: &Path, manifests: &[String]) -> anyhow::Result<()> {
+    let paths: Vec<&str> = manifests.iter().map(String::as_str).collect();
+    let listed = git(root, &[&["ls-tree", "-z", "--end-of-options", "HEAD", "--"], paths.as_slice()].concat())?;
+    // `<mode> <type> <object>\t<path>`; a symbolic link has the mode 120000.
+    let files: BTreeSet<&str> = listed
+        .split_terminator('\0')
+        .filter_map(|l| l.split_once('\t'))
+        .filter(|(kind, _)| kind.starts_with("100"))
+        .map(|(_, p)| p)
+        .collect();
+    match paths.iter().find(|p| !files.contains(*p)) {
+        None => Ok(()),
+        Some(path) => bail!(
+            "{} isn't a file in HEAD (is it behind a symbolic link, in a submodule or not committed?), so what changed in it can't be known",
+            path.escape_debug()
+        ),
+    }
+}
+
+/// What happened to each manifest, and the blob of each that was a file before, by their paths.
+type TouchedManifests = (BTreeMap<String, crates::Touch>, BTreeMap<String, String>);
+
+/// `path`, from the top of the repository, as a path from the directory `root` below it: `../a` for `a` and `sub/`.
+fn from_root(root: &str, path: &str) -> String {
+    let (mut root, mut path) = (root, path);
+    while let (Some((a, root_rest)), Some((b, path_rest))) = (root.split_once('/'), path.split_once('/'))
+        && a == b
+    {
+        (root, path) = (root_rest, path_rest);
+    }
+    "../".repeat(root.matches('/').count()) + path
+}
+
+/// The `Cargo.toml` files of the repository that differ between the commit `before` and the checkout, by their paths
+/// from `root`: a crate, or the whole workspace, can come from outside it.
+fn touched_manifests(root: &Path, before: &str) -> anyhow::Result<TouchedManifests> {
+    let args = ["diff", "--raw", "--no-renames", "--no-abbrev", "--no-relative", "-z", "--end-of-options", before, "--"];
+    let raw = git(root, &[args.as_slice(), &[":(top,glob)**/Cargo.toml"]].concat())?;
+    let below = git(root, &["rev-parse", "--show-prefix"])?;
+    let below = below.strip_suffix('\n').unwrap_or(&below);
+    let fields: Vec<&str> = raw.split_terminator('\0').collect();
+    let (mut touched, mut blobs) = (BTreeMap::new(), BTreeMap::new());
+    for pair in fields.chunks(2) {
+        let [meta, path] = pair else { bail!("git diff --raw: an entry without a path") };
+        let meta: Vec<&str> = meta.trim_start_matches(':').split_whitespace().collect();
+        let [old_mode, _, old_blob, _, status] = meta[..] else { bail!("git diff --raw: `{}`", meta.join(" ")) };
+        let touch = match status {
+            "A" => crates::Touch::Added,
+            "D" => crates::Touch::Deleted,
+            "M" | "T" => crates::Touch::Changed,
+            _ => bail!("git diff --raw: {} has the status `{status}`", path.escape_debug()),
+        };
+        let path = from_root(below, path);
+        if old_mode.starts_with("100") {
+            blobs.insert(path.clone(), old_blob.to_owned());
+        }
+        touched.insert(path, touch);
+    }
+    Ok((touched, blobs))
+}
+
+/// The contents of `blobs`, each a path and its blob, from one git: a release can touch every manifest, and starting
+/// a git for each is most of the time.
+fn blob_bytes(root: &Path, blobs: BTreeMap<String, String>) -> anyhow::Result<BTreeMap<String, Vec<u8>>> {
+    if blobs.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut git = Command::new("git");
+    git.arg("-C").arg(root).args(["cat-file", "--batch"]).stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut git = git.spawn().context("start git")?;
+    let mut stdin = git.stdin.take().context("git cat-file: no stdin")?;
+    let asked: String = blobs.values().flat_map(|blob| [blob.as_str(), "\n"]).collect();
+    // From a thread: git answers while it is asked, and either pipe can fill up.
+    let asking = std::thread::spawn(move || stdin.write_all(asked.as_bytes()));
+    let out = git.wait_with_output().context("git cat-file")?;
+    ensure!(out.status.success(), "git cat-file: {}", out.status);
+    asking.join().ok().context("git cat-file: the thread that asks it stopped")?.context("git cat-file: ask")?;
+    // For each, in order: `<blob> blob <size>`, a line break, the contents, a line break.
+    let mut rest = out.stdout.as_slice();
+    let mut found = BTreeMap::new();
+    for (path, blob) in blobs {
+        let end = rest.iter().position(|b| *b == b'\n').with_context(|| format!("git cat-file: no answer for {path}"))?;
+        let header = String::from_utf8_lossy(&rest[..end]);
+        let size = header.strip_prefix(&format!("{blob} blob ")).and_then(|size| size.parse::<usize>().ok());
+        let size = size.with_context(|| format!("git cat-file: `{header}` for {path}"))?;
+        let contents = rest[end + 1..].get(..size).with_context(|| format!("git cat-file: {path} is cut short"))?;
+        found.insert(path, contents.to_vec());
+        rest = rest[end + 1 + size..].strip_prefix(b"\n").context("git cat-file: no line break after a blob")?;
+    }
+    Ok(found)
 }
 
 /// The most directory entries to list for the members, files too: links can give one full directory thousands of paths.
@@ -2699,18 +2868,28 @@ fn compare_with(
 /// (GitHub sends zeros), or a commit from before the manifest had a version. The outer error is a
 /// commit that isn't here, the inner one a manifest that is there but can't be read.
 fn version_at(root: &Path, before: &str) -> anyhow::Result<anyhow::Result<Option<Version>>> {
-    if !before.is_empty() && before.bytes().all(|b| b == b'0') {
+    if is_no_commit(before) {
         return Ok(Ok(None));
     }
-    // Git says nothing more with --quiet, so neither does the error.
-    git(root, &["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{before}^{{commit}}")])
-        .ok()
-        .with_context(|| format!("no commit `{before}` here"))?;
+    ensure_commit(root, before)?;
     if git(root, &["ls-tree", "--name-only", "--end-of-options", before, "./Cargo.toml"])?.is_empty() {
         return Ok(Ok(None));
     }
     let path = format!("{before}:./Cargo.toml");
     Ok(git(root, &["show", "--end-of-options", &path]).and_then(|text| Ok(manifest::find_version(&text)?)).context(path))
+}
+
+/// Whether `before` is GitHub's zeros, for a branch's first push.
+fn is_no_commit(before: &str) -> bool {
+    !before.is_empty() && before.bytes().all(|b| b == b'0')
+}
+
+fn ensure_commit(root: &Path, before: &str) -> anyhow::Result<()> {
+    // Git says nothing more with --quiet, so neither does the error.
+    git(root, &["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{before}^{{commit}}")])
+        .ok()
+        .with_context(|| format!("no commit `{before}` here"))?;
+    Ok(())
 }
 
 /// Without every tag, a version that is already out would look new and be released twice.

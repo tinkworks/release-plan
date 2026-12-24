@@ -48,6 +48,8 @@ no `members` entry names outright. A member without a version can't be published
 can't be read (a manifest that can't be parsed, a named member without one, a `**` glob, more than 10,000 members), the
 note says so instead, and the decision still stands.
 
+To judge the members too, pass `--per-crate` ([below](#a-decision-for-every-crate)).
+
 | Event | `release` | `dry-run` | `skip` |
 | --- | --- | --- | --- |
 | Push | The version went up, or with `--untagged` stayed the same, and has no tag | | Its tag exists, or without `--untagged` it didn't change |
@@ -68,6 +70,80 @@ maintains an old version. Pass it only where:
 - every tag is there, not only every commit. A clone made without tags would release the same version on every push.
 - `pr` runs on the merge commit, with `--base HEAD^1`. On the branch itself, one that fell behind has a version that main
   has left.
+
+### A decision for every crate
+
+`push` and `pr` take `--per-crate`, for a workspace whose crates are released each at a version of its own. It judges
+every crate by its own version and tags, and prints four lines instead of the five about the root's version:
+
+```console
+$ release-plan push --before "$BEFORE" --per-crate
+mode=release
+why=release 1 of 2 crates: core 1.1.0
+crates=[{"before":"1.0.0","mode":"release","name":"core","own_version":true,"path":"crates/core","prerelease":false,"tag":"core-v1.1.0","version":"1.1.0","why":"the version went from 1.0.0 to 1.1.0"},{"before":null,"mode":"skip",…}]
+matrix={"include":[{"before":"1.0.0","mode":"release","name":"core",…}]}
+```
+
+- `mode` is `release` when any crate is, else `dry-run` when any is, else `skip`. `why` counts and names them.
+- `crates` is a JSON list with every crate, in the order of their paths. `before` is `null` for a crate that had no
+  version or can't be published.
+- `matrix` has the same entries for the crates that aren't skipped. GitHub refuses an empty matrix, so ask for `mode`.
+  It also refuses one with more than 256 jobs, which a changed `--build-path` reaches in a workspace with more crates.
+
+Crates that follow the root (below) share one tag, so make each tag once, in a job of its own, not once a crate:
+
+```yaml
+  tag:
+    needs: plan
+    if: needs.plan.outputs.mode == 'release'
+    steps:
+      - run: jq -r '[.include[].tag] | unique[]' <<<"$MATRIX" | while read -r tag; do ./tag.sh "$tag"; done
+        shell: bash # With pipefail.
+        env:
+          MATRIX: ${{ needs.plan.outputs.matrix }}
+  publish:
+    needs: [plan, tag]
+    strategy:
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - run: ./publish.sh "$NAME" "$VERSION"
+        env:
+          NAME: ${{ matrix.name }}
+          VERSION: ${{ matrix.version }}
+```
+
+Each value is one line whatever is in it, and a crate name has only letters, digits, `-` and `_`, or it is an error.
+`path` and `why` can hold any text from the change, so hand them to a script through `env`, never inside `run`.
+
+The rules of the table above hold for each crate, and these:
+
+- A crate that can't be published (`publish = false` or `[]`, its own or the workspace's, or no version) is always
+  skipped.
+- A crate that takes the workspace's version (`version.workspace = true`) follows the root: it is released with the
+  root's version, under the root's tag, in `--tag-format`. So does the root package, unless `[workspace.package]` has a
+  version and the package another of its own.
+- A crate that starts to follow the root is judged from the version it had itself. At that same version it isn't
+  released again. At another one, the change has to raise the root's version too: otherwise it is an error, because the
+  root's release was made, or given up, without this crate.
+- Any other crate has a tag of its own, `{name}-v{version}` unless `--crate-tag-format` says otherwise. That format has
+  `{name}` once, then `{version}` once, and right before `{version}` something that isn't a digit. A crate's first
+  release needs no earlier tag. But a tag that looks like the crate's in another format (`core/1.1.0`, `core@1.1.0`)
+  is an error when it names the same version, or when the crate has no tag in the format.
+- On a release branch, only crates whose version changed are rehearsed for the branch's name. A changed `--build-path`
+  rehearses every crate that can be published.
+
+The version before is what the crate's own manifest came to at `--before`, or at the merge base: the version written in
+it, or the one of the workspace it was in. Only manifests that the change touched are read from there, as the others
+are the same in the checkout. A crate is known by its name. One that moved to another directory, became the root package
+or came from another workspace of the repository isn't new; one that was renamed is. A new crate that follows the root
+has the root's version before as its `before`: it goes out with the root's next release.
+
+Whatever can't be known is an error (exit 2), and nothing is printed for the other crates either: a member that can't
+be found or read, a crate's manifest at `--before` that can't be read, a version that went down, a publishable member's manifest
+that isn't a file in `HEAD` (behind a symbolic link, in a submodule, not committed), a shallow clone or a sparse
+checkout. The members are found in the checkout as above, which reads each one's manifest.
+
+`--untagged` and `--changelog` can't be combined with `--per-crate` yet, and `tag` and `manual` don't take it.
 
 ### Tag names
 
@@ -451,7 +527,7 @@ release-plan smoke --app My-App --bundle-id com.example.my-app --prefix my-app -
 | --- | --- |
 | 0 | Decided, or the versions agree; also `refuse`, `wait` and `only=false` |
 | 1 | `check`: the versions disagree; `changelog check` or `cut`: a fragment or the changelog is refused |
-| 2 | Can't decide: a tag that isn't the version, a version that went down, with `--untagged` one below a version that is out, an earlier `Cargo.toml` that can't be read (unless the version now is already tagged), no merge base for `pr`, a `--build-path` that matches nothing, a shallow clone, a `--changelog` with no entry for the version or that can't be read, a `check` with nothing to compare, a commit list or a fact for `lock` that is missing or isn't right, a version at C that can't be read, a `bump` that can't be written, a `--binary-json` copy that can't be read, no `CHANGELOG.md` for `changelog cut` or `section`, neither `changelog.d/` nor `CHANGELOG.md` for `changelog check`, a fact `gather` reads from the API that can't be read or isn't right, a bump pull request `bump --open-pr` can't commit or open, a crates.io index lookup or cargo command `publish` runs that fails, a checksum, archive or name that `brew` misses or refuses, a `--tag-format` that is refused, tags that are there with none in `--tag-format`, a version's tag that is missing while `X.Y.Z` or `vX.Y.Z` names the version |
+| 2 | Can't decide: a tag that isn't the version, a version that went down, with `--untagged` one below a version that is out, an earlier `Cargo.toml` that can't be read (unless the version now is already tagged), no merge base for `pr`, a `--build-path` that matches nothing, a shallow clone, a `--changelog` with no entry for the version or that can't be read, a `check` with nothing to compare, a commit list or a fact for `lock` that is missing or isn't right, a version at C that can't be read, a `bump` that can't be written, a `--binary-json` copy that can't be read, no `CHANGELOG.md` for `changelog cut` or `section`, neither `changelog.d/` nor `CHANGELOG.md` for `changelog check`, a fact `gather` reads from the API that can't be read or isn't right, a bump pull request `bump --open-pr` can't commit or open, a crates.io index lookup or cargo command `publish` runs that fails, a checksum, archive or name that `brew` misses or refuses, a `--tag-format` that is refused, tags that are there with none in `--tag-format`, a version's tag that is missing while `X.Y.Z` or `vX.Y.Z` names the version, with `--per-crate` [any crate](#a-decision-for-every-crate) that can't be decided |
 
 A push needs every tag, or a version that is already out would look new. `release-plan` refuses a shallow clone;
 in `actions/checkout`, set `fetch-depth: 0`. A pull request needs them only if its version differs from its merge

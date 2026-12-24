@@ -17,7 +17,8 @@
 //! `apicommit` builds the commit and pull request `bump --open-pr` makes through that API, and `publish` decides
 //! which workspace crates are pending on crates.io.
 //!
-//! Only the root manifest's version is decided. [`members`] names the workspace members whose versions are their own.
+//! [`decide()`] is about one version, the root manifest's, and [`members`] names the workspace members whose versions
+//! are their own. [`crates`] decides for every crate of a workspace.
 //!
 //! [`TagFormat`] says how release tags are named, `v{version}` unless told otherwise; [`decide_with`] decides with one.
 //!
@@ -54,6 +55,7 @@ pub mod binstall;
 pub mod brew;
 pub mod bump;
 mod changelog;
+pub mod crates;
 mod decide;
 #[cfg(feature = "cli")]
 pub mod desktop;
@@ -82,9 +84,9 @@ pub mod release;
 pub mod scope;
 pub mod tag;
 
-pub use decide::{Changelog, Decision, Event, Mode, Policy, decide, decide_with};
+pub use decide::{Changelog, Decision, Event, Mode, Policy, decide, decide_crate, decide_with};
 pub use semver::Version;
-pub use tag::TagFormat;
+pub use tag::{CrateTagFormat, TagFormat};
 
 /// Why nothing can be decided, or a manifest can't be read.
 ///

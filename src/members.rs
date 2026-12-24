@@ -1,7 +1,8 @@
 //! The workspace members whose versions are their own, which the root's version doesn't decide. No files.
 //!
 //! The decision is about one version, the root manifest's. A workspace's members can each have a version of their own
-//! (`version = "0.91.0"` rather than `version.workspace = true`), and nothing here judges those: this only names them.
+//! (`version = "0.91.0"` rather than `version.workspace = true`): [`own_versions`] names those, for a decision about
+//! the root's version only, and [`packages`] gives every member, for [`crate::crates`] to judge each.
 //!
 //! The members are found as Cargo finds them: the root package, the directories `[workspace] members` names, its
 //! globs (`*`, `?`, `[a-z]`, `[!a]` in a part of the path) included, and the path dependencies inside the workspace
@@ -60,11 +61,34 @@ pub struct Member {
 pub fn own_versions<E: From<Error>>(
     root: &str,
     version: &Version,
-    mut read: impl FnMut(&str) -> Result<Option<String>, E>,
-    mut dirs: impl FnMut(&str) -> Result<Vec<String>, E>,
+    read: impl FnMut(&str) -> Result<Option<String>, E>,
+    dirs: impl FnMut(&str) -> Result<Vec<String>, E>,
 ) -> Result<Vec<Member>, E> {
     let table = manifest::parse(root)?;
     let Some(workspace) = table.get("workspace") else { return Ok(Vec::new()) };
+    let mut found = Vec::new();
+    walk(root, &table, workspace, read, dirs, |path, member| {
+        if let Some((name, own)) = own_version(member)?
+            && own != *version
+        {
+            found.push(Member { path: path.to_owned(), name, version: own, publish: publishes(member) });
+        }
+        Ok(())
+    })?;
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(found)
+}
+
+/// Calls `visit` with the path and the manifest of each member of the workspace whose root manifest is `root`, read as
+/// `table`. An error of `visit` gets the manifest's path in front.
+pub(crate) fn walk<E: From<Error>>(
+    root: &str,
+    table: &Table,
+    workspace: &Value,
+    mut read: impl FnMut(&str) -> Result<Option<String>, E>,
+    mut dirs: impl FnMut(&str) -> Result<Vec<String>, E>,
+    mut visit: impl FnMut(&str, &Table) -> Result<(), Error>,
+) -> Result<(), E> {
     let paths = |key: &str| -> Result<Vec<&str>, Error> {
         let Some(list) = workspace.get(key) else { return Ok(Vec::new()) };
         let list = list.as_array().ok_or_else(|| Error(format!("workspace.{key} isn't a list")))?;
@@ -88,7 +112,6 @@ pub fn own_versions<E: From<Error>>(
             }
         }
     }
-    let mut found = Vec::new();
     let mut missing = Vec::new();
     let mut read_so_far = 0_usize;
     let mut shared = BTreeSet::new();
@@ -118,18 +141,132 @@ pub fn own_versions<E: From<Error>>(
                 queue.push(dep, true)?;
             }
         }
-        if let Some((name, own)) = own_version(&member).map_err(|e| Error(format!("{path}/Cargo.toml: {e}")))?
-            && own != *version
-        {
-            found.push(Member { path, name, version: own, publish: publishes(&member) });
-        }
+        visit(&path, &member).map_err(|e| Error(format!("{path}/Cargo.toml: {e}")))?;
     }
     // Cargo refuses such a workspace. A directory that only a glob found may be anything.
     if let Some(dir) = missing.iter().find(|dir| queue.seen.get(*dir) == Some(&true)) {
         return Err(Error(format!("{}/Cargo.toml: not found, but a `members` entry or a path dependency names it", dir.join("/"))).into());
     }
+    Ok(())
+}
+
+/// A crate of the workspace, to be judged by itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Package {
+    /// Its directory, from the workspace root, `/` between the parts; `.` for the root package.
+    pub path: String,
+    /// Its name: letters, digits, `-` and `_` only, and no `-` first.
+    pub name: String,
+    /// Its version, the workspace's when it takes that.
+    pub version: Version,
+    /// Whether the version is its own. Otherwise it is the root's: `version.workspace = true`, or the root package of
+    /// a workspace without a version for its members.
+    pub own_version: bool,
+    /// Whether it may be published: it has a version, and `publish` isn't `false` or `[]`, here or in the workspace's
+    /// `publish` that it takes.
+    pub publish: bool,
+}
+
+impl Package {
+    /// Its manifest's path from the workspace root.
+    pub fn manifest(&self) -> String {
+        if self.path == "." { "Cargo.toml".into() } else { format!("{}/Cargo.toml", self.path) }
+    }
+}
+
+/// Every crate of the workspace whose root manifest is `root`, in order of their paths; the one package when `root` has
+/// no `[workspace]`. `read` and `dirs` are as in [`own_versions`].
+///
+/// # Errors
+///
+/// As [`own_versions`]; also a name Cargo wouldn't take, which could mean something to a shell, two crates with one
+/// name, a `version` or `publish` that is neither written out nor the workspace's, and a member outside the root.
+pub fn packages<E: From<Error>>(
+    root: &str,
+    read: impl FnMut(&str) -> Result<Option<String>, E>,
+    dirs: impl FnMut(&str) -> Result<Vec<String>, E>,
+) -> Result<Vec<Package>, E> {
+    let table = manifest::parse(root)?;
+    let workspace = table.get("workspace");
+    let shared = workspace.and_then(|w| w.get("package"));
+    let mut found = Vec::new();
+    let mut names = BTreeSet::new();
+    let mut visit = |path: &str, member: &Table| {
+        let Some((name, written)) = identity(member)? else { return Ok(()) };
+        if path == ".." || path.starts_with("../") {
+            return Err(Error("a member outside the workspace root can't be judged".into()));
+        }
+        let accepted = name.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') && !name.starts_with('-') && !name.is_empty();
+        if !accepted {
+            return Err(Error(format!("`{}` isn't a package name", name.escape_debug())));
+        }
+        if !names.insert(name.clone()) {
+            return Err(Error(format!("another member is named `{name}` too")));
+        }
+        let of_workspace = |key: &str| shared.and_then(|p| p.get(key));
+        let (version, own_version) = match written {
+            Written::Own(version) => (Some(version), path != "." || of_workspace("version").is_some()),
+            Written::Workspace => {
+                let version = of_workspace("version").and_then(Value::as_str);
+                let version = version.ok_or_else(|| Error("it takes the workspace's version, and there is none".into()))?;
+                (Some(manifest::parse_version(version)?), false)
+            }
+            Written::Missing => (None, true),
+        };
+        let publish = match member.get("package").and_then(|p| p.get("publish")) {
+            Some(own) if takes_workspaces(own) => {
+                of_workspace("publish").ok_or_else(|| Error("it takes the workspace's `publish`, and there is none".into())).map(Some)?
+            }
+            own => own,
+        };
+        let publish = match publish {
+            None => true,
+            Some(Value::Boolean(publish)) => *publish,
+            Some(Value::Array(registries)) => !registries.is_empty(),
+            Some(_) => return Err(Error("`publish` is neither true, false nor a list of registries".into())),
+        };
+        // As Cargo does: a package without a version is 0.0.0 and can't be published.
+        let publish = publish && version.is_some();
+        let version = version.unwrap_or(Version::new(0, 0, 0));
+        found.push(Package { path: path.to_owned(), name, version, own_version, publish });
+        Ok(())
+    };
+    match workspace {
+        Some(workspace) => walk(root, &table, workspace, read, dirs, visit)?,
+        None => visit(".", &table).map_err(|e| Error(format!("Cargo.toml: {e}")))?,
+    }
     found.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(found)
+}
+
+/// A package's version, as its manifest writes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Written {
+    /// Written out.
+    Own(Version),
+    /// `version.workspace = true`.
+    Workspace,
+    /// None.
+    Missing,
+}
+
+/// The package's name and version in a manifest, `None` when it has no `[package]`.
+pub(crate) fn identity(manifest: &Table) -> Result<Option<(String, Written)>, Error> {
+    let Some(package) = manifest.get("package") else { return Ok(None) };
+    let name = package.get("name").and_then(Value::as_str).ok_or_else(|| Error("the package has no name".into()))?;
+    let version = match package.get("version") {
+        None => Written::Missing,
+        Some(Value::String(text)) => Written::Own(manifest::parse_version(text)?),
+        Some(value) if takes_workspaces(value) => Written::Workspace,
+        Some(_) => return Err(Error("the version is neither written out nor the workspace's".into())),
+    };
+    Ok(Some((name.to_owned(), version)))
+}
+
+/// Whether a key's value is `{ workspace = true }`.
+fn takes_workspaces(value: &Value) -> bool {
+    value.get("workspace").and_then(Value::as_bool) == Some(true)
 }
 
 /// What `tag`, `push`, `pr` and `manual` say of `members` when `version` was decided: `None` when there are none.
@@ -334,7 +471,7 @@ impl Globs {
 
 /// `path`'s parts below `from`, without `.` and with each `..` taking the part before it away. A `..` that goes above
 /// the start stays.
-fn normal(path: &str, from: &[String]) -> Vec<String> {
+pub(crate) fn normal(path: &str, from: &[String]) -> Vec<String> {
     let mut parts = from.to_vec();
     for part in path.split(['/', '\\']) {
         match part {
@@ -678,5 +815,78 @@ mod tests {
             "only the root's version, 0.62.0, was judged; 2 workspace members have versions of their own: gix 0.91.0, \
              tests 0.0.1 (publish = false)"
         );
+    }
+
+    /// The packages of `root` with these other manifests, each a path and its text.
+    fn crates(root: &str, files: &[(&str, &str)]) -> Result<Vec<Package>, String> {
+        let read = |path: &str| Ok(files.iter().find(|(p, _)| *p == path).map(|(_, text)| (*text).to_owned()));
+        packages::<Error>(root, read, |_| Ok(Vec::new())).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_package_has_its_own_version_or_the_roots() {
+        let root = "[workspace]\nmembers = ['a', 'b', 'c']\n[workspace.package]\nversion = '2.0.0'\npublish = false\n\
+                    [package]\nname = 'root'\nversion.workspace = true\n";
+        let files = [
+            // The same number as the root's, and still its own.
+            ("a/Cargo.toml", "[package]\nname = 'a'\nversion = '2.0.0'"),
+            ("b/Cargo.toml", "[package]\nname = 'b'\nversion.workspace = true\npublish.workspace = true"),
+            ("c/Cargo.toml", "[package]\nname = 'c'"),
+        ];
+        let found = crates(root, &files).unwrap();
+        let found: Vec<_> = found.iter().map(|p| (p.manifest(), p.version.to_string(), p.own_version, p.publish)).collect();
+        assert_eq!(
+            found,
+            [
+                ("Cargo.toml".into(), "2.0.0".into(), false, true),
+                ("a/Cargo.toml".into(), "2.0.0".into(), true, true),
+                ("b/Cargo.toml".into(), "2.0.0".into(), false, false),
+                ("c/Cargo.toml".into(), "0.0.0".into(), true, false),
+            ]
+        );
+        // The root package's version is the root's, unless the members have one apart from it.
+        let own = |root: &str| crates(root, &[]).unwrap()[0].own_version;
+        assert!(!own("[package]\nname = 'r'\nversion = '1.0.0'"), "no workspace");
+        assert!(!own("[workspace]\n[package]\nname = 'r'\nversion = '1.0.0'"));
+        assert!(own("[workspace.package]\nversion = '2.0.0'\n[package]\nname = 'r'\nversion = '1.0.0'"));
+        assert_eq!(crates("[workspace]", &[]).unwrap(), []);
+    }
+
+    #[test]
+    fn publish_is_read_in_every_form() {
+        let publish = |line: &str| {
+            crates(&format!("[workspace.package]\npublish = []\n[package]\nname = 'r'\nversion = '1.0.0'\n{line}"), &[])
+                .map(|p| p[0].publish)
+        };
+        for yes in ["", "publish = true", "publish = ['crates-io']"] {
+            assert_eq!(publish(yes), Ok(true), "{yes}");
+        }
+        for no in ["publish = false", "publish = []", "publish.workspace = true"] {
+            assert_eq!(publish(no), Ok(false), "{no}");
+        }
+        assert!(publish("publish = 'false'").is_err());
+        assert!(crates("[package]\nname = 'r'\nversion = '1.0.0'\npublish.workspace = true", &[]).is_err());
+    }
+
+    #[test]
+    fn a_package_that_cannot_be_judged_is_an_error() {
+        let refused = |member: &str| crates("[workspace]\nmembers = ['a']", &[("a/Cargo.toml", member)]).unwrap_err();
+        for (member, why) in [
+            ("[package]\nname = 'a'\nversion.workspace = true", "a/Cargo.toml: it takes the workspace's version, and there is none"),
+            ("[package]\nname = 'a'\nversion = 1", "a/Cargo.toml: the version is neither written out nor the workspace's"),
+            ("[package]\nname = 'a'\nversion = '1'", "a/Cargo.toml: version `1`"),
+            ("[package]\nversion = '1.0.0'", "a/Cargo.toml: the package has no name"),
+            ("[package", "a/Cargo.toml: TOML parse error"),
+        ] {
+            assert!(refused(member).starts_with(why), "{member}: {}", refused(member));
+        }
+        for name in ["", "-a", "a b", "a;b", "$(a)", "a\\nmode=release", "a/b", "a.b", "{version}"] {
+            assert!(refused(&format!("[package]\nname = \"{name}\"\nversion = '1.0.0'")).contains("isn't a package name"), "{name}");
+        }
+        let a = "[package]\nname = 'a'\nversion = '1.0.0'";
+        let twice = crates("[workspace]\nmembers = ['a', 'b']", &[("a/Cargo.toml", a), ("b/Cargo.toml", a)]).unwrap_err();
+        assert_eq!(twice, "b/Cargo.toml: another member is named `a` too");
+        let outside = crates("[workspace]\nmembers = ['../a']", &[("../a/Cargo.toml", a)]).unwrap_err();
+        assert_eq!(outside, "../a/Cargo.toml: a member outside the workspace root can't be judged");
     }
 }
