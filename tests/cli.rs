@@ -1713,6 +1713,10 @@ fn regression_130_notes_fill_in_the_install_text() {
     let (code, out, err) = notes("## Install\n\ngh attestation verify --repo {repo}\n");
     assert_eq!((code, out.as_str()), (Some(2), ""), "nothing is printed");
     assert!(err.contains("install.md: line 3: {repo} isn't a placeholder"), "{err}");
+    // The issue's own example: filled in, it would be `a-$0.1.0.tar.gz`.
+    let (code, out, err) = notes("curl -LO https://example.com/{version}/a-${version}.tar.gz\n");
+    assert_eq!((code, out.as_str()), (Some(2), ""), "nothing is printed");
+    assert!(err.contains("install.md: line 1: `${version}`: write `{version}` for the value"), "{err}");
 }
 
 /// `brew --sums <dir>`: every checksum file in it is read, and the archives that are there are checked too.
