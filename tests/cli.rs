@@ -2878,3 +2878,194 @@ fn regression_110_globs_through_links_end() {
     assert!(out.starts_with("mode=release\n"), "{out}");
     assert_eq!(err, "note: can't tell which workspace members have versions of their own: more than 10000 members\n");
 }
+
+/// A file of a workspace, committed with the rest by `commit`.
+fn write(root: &Path, path: &str, text: &str) {
+    let path = root.join(path);
+    std::fs::create_dir_all(path.parent().expect("a directory")).expect("mkdir");
+    std::fs::write(path, text).expect("write");
+}
+
+fn commit(root: &Path) {
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "x"]);
+}
+
+fn package(name: &str, rest: &str) -> String {
+    format!("[package]\nname = \"{name}\"\n{rest}\n")
+}
+
+/// A virtual workspace, its members following it at 2.0.0 (`f`), at 1.0.0 (`a`, `b`) and never published (`p`), each
+/// released; then `a` goes to 1.1.0 and `p` to 0.2.0.
+fn crates_repo(name: &str) -> PathBuf {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("mkdir");
+    git(&root, &["init", "-q"]);
+    write(&root, "Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n[workspace.package]\nversion = \"2.0.0\"\n");
+    write(&root, "crates/a/Cargo.toml", &package("a", "version = \"1.0.0\""));
+    write(&root, "crates/b/Cargo.toml", &package("b", "version = \"1.0.0\""));
+    write(&root, "crates/f/Cargo.toml", &package("f", "version.workspace = true"));
+    write(&root, "crates/p/Cargo.toml", &package("p", "version = \"0.1.0\"\npublish = false"));
+    commit(&root);
+    for tag in ["v2.0.0", "a-v1.0.0", "b-v1.0.0"] {
+        git(&root, &["tag", tag]);
+    }
+    write(&root, "crates/a/Cargo.toml", &package("a", "version = \"1.1.0\""));
+    write(&root, "crates/p/Cargo.toml", &package("p", "version = \"0.2.0\"\npublish = false"));
+    commit(&root);
+    root
+}
+
+const PER_CRATE: [&str; 4] = ["push", "--before", "HEAD^", "--per-crate"];
+
+/// The exit code, what stderr says, and `name mode tag` of each crate.
+fn per_crate(root: &Path, args: &[&str]) -> (Option<i32>, String, Vec<String>) {
+    let out = Command::new(env!("CARGO_BIN_EXE_release-plan")).arg("-C").arg(root).args(args).output().expect("run release-plan");
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr).into_owned());
+    let crates = stdout.lines().find_map(|l| l.strip_prefix("crates=")).map_or_else(Vec::new, |json| {
+        let list: serde_json::Value = serde_json::from_str(json).expect("JSON");
+        let text = |c: &serde_json::Value, key: &str| c[key].as_str().expect("text").to_owned();
+        let list = list.as_array().expect("a list");
+        list.iter().map(|c| format!("{} {} {}", text(c, "name"), text(c, "mode"), text(c, "tag"))).collect()
+    });
+    assert_eq!(out.status.success(), !crates.is_empty(), "nothing on stdout with an error: {stdout}{stderr}");
+    (out.status.code(), stderr, crates)
+}
+
+#[test]
+fn per_crate_decides_for_every_crate_in_one_output() {
+    let root = crates_repo("per_crate");
+    let (code, out) = release_plan(&root, &PER_CRATE);
+    let a = r#"{"before":"1.0.0","mode":"release","name":"a","own_version":true,"path":"crates/a","prerelease":false,"tag":"a-v1.1.0","version":"1.1.0","why":"the version went from 1.0.0 to 1.1.0"}"#;
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!((code, lines.len()), (Some(0), 4), "{out}");
+    assert_eq!(lines[..2], ["mode=release", "why=release 1 of 4 crates: a 1.1.0"]);
+    assert!(lines[2].starts_with(&format!("crates=[{a},{{")), "{out}");
+    assert_eq!(lines[3], format!("matrix={{\"include\":[{a}]}}"));
+
+    let same = ["b skip b-v1.0.0", "f skip v2.0.0", "p skip p-v0.2.0"];
+    let with = |first: &str| [&[first], same.as_slice()].concat().iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    assert_eq!(per_crate(&root, &PER_CRATE), (Some(0), String::new(), with("a release a-v1.1.0")), "no note: every crate was judged");
+    assert_eq!(per_crate(&root, &["push", "--before", "HEAD", "--per-crate"]).2, with("a skip a-v1.1.0"));
+    let pr = |branch, more: &[&str]| per_crate(&root, &[&["pr", "--branch", branch, "--base", "HEAD^", "--per-crate"], more].concat());
+    assert_eq!(pr("x", &[]).2, with("a dry-run a-v1.1.0"));
+    assert_eq!(pr("release/a", &[]).2, with("a dry-run a-v1.1.0"), "the branch rehearses only what it changes");
+    let every = ["a dry-run a-v1.1.0", "b dry-run b-v1.0.0", "f dry-run v2.0.0", "p skip p-v0.2.0"];
+    assert_eq!(pr("x", &["--build-path", "crates/p/"]).2, every);
+    assert_eq!(pr("x", &["--build-path", "nowhere/"]).0, Some(2));
+    git(&root, &["tag", "a-v1.1.0"]);
+    assert_eq!(per_crate(&root, &PER_CRATE).2, with("a skip a-v1.1.0"));
+    // The branch's first push: nothing before, and only `a` and the root's followers are asked for their tags.
+    let zeros = "0".repeat(40);
+    assert_eq!(per_crate(&root, &["push", "--before", &zeros, "--per-crate"]).2, with("a skip a-v1.1.0"));
+
+    // The root's version goes up: its follower is released under the root's tag.
+    write(&root, "Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n[workspace.package]\nversion = \"2.1.0\"\n");
+    commit(&root);
+    assert_eq!(per_crate(&root, &PER_CRATE).2, ["a skip a-v1.1.0", "b skip b-v1.0.0", "f release v2.1.0", "p skip p-v0.2.0"]);
+    // Without the flag, the output is what it was.
+    let want = "mode=release\nwhy=the version went from 2.0.0 to 2.1.0\nversion=2.1.0\ntag=v2.1.0\nprerelease=false\n";
+    assert_eq!(release_plan(&root, &["push", "--before", "HEAD^"]), (Some(0), want.into()));
+}
+
+#[test]
+fn per_crate_needs_no_version_in_the_root_and_works_below_the_top() {
+    let top = crates_repo("per_crate_below");
+    std::fs::create_dir(top.join("sub")).expect("mkdir");
+    git(&top, &["mv", "Cargo.toml", "crates", "sub/"]);
+    write(&top, "sub/Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+    std::fs::remove_dir_all(top.join("sub/crates/f")).expect("rm");
+    commit(&top);
+    write(&top, "sub/crates/b/Cargo.toml", &package("b", "version = \"1.0.1\""));
+    commit(&top);
+    let root = top.join("sub");
+    assert_eq!(per_crate(&root, &PER_CRATE).2, ["a skip a-v1.1.0", "b release b-v1.0.1", "p skip p-v0.2.0"]);
+    assert_eq!(release_plan(&root, &["push", "--before", "HEAD^"]).0, Some(2), "without the flag the root needs one");
+}
+
+#[test]
+fn per_crate_knows_a_crate_that_moved() {
+    let root = crates_repo("per_crate_moved");
+    git(&root, &["mv", "crates/b", "crates/z"]);
+    git(&root, &["tag", "-d", "b-v1.0.0"]);
+    commit(&root);
+    let (code, _, crates) = per_crate(&root, &PER_CRATE);
+    assert_eq!((code, crates.last().map(String::as_str)), (Some(0), Some("b skip b-v1.0.0")), "not a first version");
+}
+
+#[test]
+fn per_crate_reads_only_the_touched_manifests_before() {
+    let root = crates_repo("per_crate_touched");
+    // Broken before and still a problem of nobody: a test's manifest, touched, that no member names.
+    write(&root, "tests/x/Cargo.toml", "not toml");
+    // Broken before, for the crate the next commit mends.
+    write(&root, "crates/b/Cargo.toml", "not toml");
+    commit(&root);
+    write(&root, "tests/x/Cargo.toml", "not toml either");
+    write(&root, "crates/a/Cargo.toml", &package("a", "version = \"1.2.0\""));
+    let (code, stderr, _) = per_crate(&root, &PER_CRATE);
+    assert_eq!(code, Some(2), "a member that can't be read now");
+    assert!(stderr.contains("crates/b/Cargo.toml: TOML parse error"), "{stderr}");
+    write(&root, "crates/b/Cargo.toml", &package("b", "version = \"1.0.0\""));
+    commit(&root);
+    let (code, stderr, _) = per_crate(&root, &PER_CRATE);
+    assert_eq!(code, Some(2), "its version before isn't known");
+    assert!(stderr.contains("crates/b/Cargo.toml before the change: TOML parse error"), "{stderr}");
+    write(&root, "crates/a/Cargo.toml", &package("a", "version = \"1.3.0\""));
+    write(&root, "tests/x/Cargo.toml", "nor this");
+    commit(&root);
+    assert_eq!(per_crate(&root, &PER_CRATE).2[0], "a release a-v1.3.0", "nothing broken is touched but the test's");
+}
+
+#[test]
+fn per_crate_refuses_what_it_could_miss() {
+    let refused = |root: &Path, args: &[&str], why: &str| {
+        let (code, stderr, _) = per_crate(root, args);
+        assert_eq!(code, Some(2), "{stderr}");
+        assert!(stderr.contains(why), "{why}: {stderr}");
+    };
+    let root = crates_repo("per_crate_refused");
+    refused(&root, &["push", "--before", "HEAD^", "--per-crate", "--untagged"], "--untagged");
+    refused(&root, &["push", "--before", "HEAD^", "--per-crate", "--changelog", "x"], "--changelog");
+    refused(&root, &["push", "--before", "HEAD^", "--crate-tag-format", "{name}/{version}"], "--per-crate");
+    refused(&root, &["push", "--before", "HEAD^", "--per-crate", "--crate-tag-format", "v{version}"], "has no `{name}`");
+    refused(
+        &root,
+        &["push", "--before", "HEAD^", "--per-crate", "--crate-tag-format", "{name}/{version}"],
+        "`a-v1.0.0` looks like a's too",
+    );
+    refused(&root, &["push", "--before", "nowhere", "--per-crate"], "no commit `nowhere` here");
+    git(&root, &["config", "core.sparseCheckout", "true"]);
+    refused(&root, &PER_CRATE, "a sparse checkout may lack crates");
+    git(&root, &["config", "core.sparseCheckout", "false"]);
+    assert_eq!(per_crate(&root, &PER_CRATE).0, Some(0));
+
+    let clone = root.with_file_name("per_crate_shallow");
+    let _ = std::fs::remove_dir_all(&clone);
+    let from = format!("file://{}", root.display());
+    git(&root, &["clone", "-q", "--depth", "1", &from, clone.to_str().expect("UTF-8")]);
+    refused(&clone, &["push", "--before", "HEAD", "--per-crate"], "a shallow clone may lack tags");
+
+    write(&root, "crates/new/Cargo.toml", &package("new", "version = \"0.1.0\""));
+    refused(&root, &PER_CRATE, "crates/new/Cargo.toml isn't a file in HEAD");
+    write(&root, "crates/new/Cargo.toml", &package("new\\nmode=release", "version = \"0.1.0\""));
+    refused(&root, &PER_CRATE, "`new\\nmode=release` isn't a package name");
+}
+
+/// Git names the change by the real path, so a crate behind a link would look as if it stayed the same.
+#[cfg(unix)]
+#[test]
+fn per_crate_refuses_a_crate_behind_a_symbolic_link() {
+    let root = crates_repo("per_crate_link");
+    write(&root, "real/l/Cargo.toml", &package("l", "version = \"0.1.0\""));
+    std::os::unix::fs::symlink("../real/l", root.join("crates/l")).expect("link");
+    commit(&root);
+    let (code, stderr, _) = per_crate(&root, &PER_CRATE);
+    assert_eq!(code, Some(2));
+    assert!(stderr.contains("crates/l/Cargo.toml isn't a file in HEAD"), "{stderr}");
+    // One that is never released can be anywhere.
+    write(&root, "real/l/Cargo.toml", &package("l", "version = \"0.1.0\"\npublish = false"));
+    commit(&root);
+    assert_eq!(per_crate(&root, &PER_CRATE).0, Some(0));
+}

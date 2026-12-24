@@ -205,6 +205,28 @@ pub fn decide_with(version: &Version, event: &Event, changelog: Option<&Changelo
     Ok(Decision { mode, why, version: version.clone(), tag: format.name(version) })
 }
 
+/// Decides what `event` releases of one crate of a workspace, by the crate's own facts: its `version`, the tags in its
+/// `format`, and in `event` its version before. As [`decide_with`], and:
+///
+/// - A crate that may not be published (`publish` is false) is always skipped.
+/// - On a release branch, a crate whose version stayed the same isn't part of the release, so the branch is no reason
+///   to rehearse it.
+///
+/// # Errors
+///
+/// As [`decide_with`], for a crate that may be published.
+pub fn decide_crate(version: &Version, publish: bool, event: &Event, format: &TagFormat) -> Result<Decision, Error> {
+    if !publish {
+        let why = "it can't be published (`publish = false` or no version), so it is never released".into();
+        return Ok(Decision { mode: Mode::Skip, why, version: version.clone(), tag: format.name(version) });
+    }
+    let mut event = event.clone();
+    if let Event::PullRequest { release, before, .. } = &mut event {
+        *release &= before.as_ref() != Some(version);
+    }
+    decide_with(version, &event, None, format)
+}
+
 impl fmt::Display for Decision {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "mode={}", self.mode)?;
@@ -259,6 +281,37 @@ mod tests {
         let text = if has_entry { format!("## {version}\n- Something\n") } else { String::new() };
         let changelog = Changelog { name: "CHANGELOG.md", text: &text, package: None };
         decide(&v(version), event, Some(&changelog)).ok().map(|d| d.mode)
+    }
+
+    #[test]
+    fn a_crate_that_may_not_be_published_is_never_released() {
+        let format = TagFormat::parse("a-v{version}").unwrap();
+        let decided = |publish, event: &Event| decide_crate(&v("1.1.0"), publish, event, &format).map(|d| d.mode).ok();
+        // Raised, the first version, lowered, and tags unknown; a pull request for each reason to rehearse.
+        let unknown = Event::Push { before: None, tagged: None, policy: Policy::Raised };
+        for (event, published) in [
+            (push(Some("1.0.0"), false), Some(Mode::Release)),
+            (push(None, false), Some(Mode::Release)),
+            (push(Some("1.2.0"), false), None),
+            (unknown, None),
+            (pr(false, None, Some("1.0.0"), false), Some(Mode::DryRun)),
+            (pr(true, None, Some("1.0.0"), true), Some(Mode::DryRun)),
+            (pr(false, Some("ci/"), Some("1.1.0"), false), Some(Mode::DryRun)),
+        ] {
+            assert_eq!(decided(true, &event), published, "{event:?}");
+            assert_eq!(decided(false, &event), Some(Mode::Skip), "{event:?}");
+        }
+        assert_eq!(decide_crate(&v("1.1.0"), true, &push(Some("1.0.0"), false), &format).unwrap().tag, "a-v1.1.0");
+    }
+
+    #[test]
+    fn a_release_branch_rehearses_only_the_crates_it_changes() {
+        let mode = |event: &Event| decide_crate(&v("1.1.0"), true, event, &TagFormat::default()).unwrap().mode;
+        assert_eq!(mode(&pr(true, None, Some("1.1.0"), false)), Mode::Skip, "unchanged");
+        assert_eq!(mode(&pr(true, None, Some("1.0.0"), true)), Mode::DryRun, "changed, its tag exists");
+        assert_eq!(mode(&pr(false, None, Some("1.0.0"), true)), Mode::Skip, "the same on another branch");
+        assert_eq!(mode(&pr(true, None, None, true)), Mode::DryRun, "new, its tag exists");
+        assert_eq!(mode(&pr(true, Some("ci/"), Some("1.1.0"), false)), Mode::DryRun, "a build path is a reason for every crate");
     }
 
     #[test]

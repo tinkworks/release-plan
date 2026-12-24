@@ -10,14 +10,16 @@ Decides what a push, tag or pull request would release, before anything builds.
 - `src/fragments.rs`: `changelog.d/` fragments, checked and cut into `CHANGELOG.md`, a version's section, and whether
   a change to shipped code needs a fragment. No files.
 - `src/manifest.rs`: versions in `Cargo.toml`.
-- `src/members.rs`: the workspace members with versions of their own, found as Cargo finds members, to name them:
-  only the root's version is judged. No files; `main.rs` reads them. The one exception to "work grows with the change"
+- `src/crates.rs`: the decision for every crate (`--per-crate`): each one's version before, from the manifests the
+  change touched, its own tags, and the output. The rules are `decide_crate` in `decide.rs`. No git or files.
+- `src/members.rs`: the workspace members, found as Cargo finds them: those with versions of their own, to name them
+  when only the root's version is judged, and all of them for `crates.rs`. No files; `main.rs` reads them. The one exception to "work grows with the change"
   below: it reads every member's manifest, up to the limits at its top.
 - `src/advance.rs`: the branch kept at the newest green commit, fast-forward only (never backwards, never
   rewriting). No git.
 - `src/license.rs`: the SPDX license from the manifest, and its Homebrew line. No files.
 - `src/tag.rs`: how release tags are named (`--tag-format`, `v{version}` by default): a version's tag, a tag's
-  version, and the refusal when there are tags and none is in the format. No git.
+  version, a crate's (`--crate-tag-format`), and the refusal when there are tags and none is in the format. No git.
 - `src/package.rs` (only with `cli`): the release archives' names and contents. No files.
 - `src/desktop.rs` (only with `cli`): a Rune desktop app's macOS bundle, and the receipt that says it is ready. No files.
 - `src/brew.rs`, `src/binstall.rs`, `src/preflight.rs`, `src/notes.rs`, `src/init.rs`, `src/release.rs` (only with
