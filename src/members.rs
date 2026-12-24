@@ -81,7 +81,7 @@ pub fn own_versions<E: From<Error>>(
 
 /// Calls `visit` with the path and the manifest of each member of the workspace whose root manifest is `root`, read as
 /// `table`. An error of `visit` gets the manifest's path in front.
-fn walk<E: From<Error>>(
+pub(crate) fn walk<E: From<Error>>(
     root: &str,
     table: &Table,
     workspace: &Value,
@@ -471,7 +471,7 @@ impl Globs {
 
 /// `path`'s parts below `from`, without `.` and with each `..` taking the part before it away. A `..` that goes above
 /// the start stays.
-fn normal(path: &str, from: &[String]) -> Vec<String> {
+pub(crate) fn normal(path: &str, from: &[String]) -> Vec<String> {
     let mut parts = from.to_vec();
     for part in path.split(['/', '\\']) {
         match part {

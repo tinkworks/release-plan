@@ -87,19 +87,29 @@ matrix={"include":[{"before":"1.0.0","mode":"release","name":"core",…}]}
 - `mode` is `release` when any crate is, else `dry-run` when any is, else `skip`. `why` counts and names them.
 - `crates` is a JSON list with every crate, in the order of their paths. `before` is `null` for a crate that had no
   version or can't be published.
-- `matrix` has the same entries for the crates that aren't skipped. GitHub refuses an empty matrix, so ask for `mode`:
+- `matrix` has the same entries for the crates that aren't skipped. GitHub refuses an empty matrix, so ask for `mode`.
+  It also refuses one with more than 256 jobs, which a changed `--build-path` reaches in a workspace with more crates.
+
+Crates that follow the root (below) share one tag, so make each tag once, in a job of its own, not once a crate:
 
 ```yaml
-  release:
+  tag:
     needs: plan
     if: needs.plan.outputs.mode == 'release'
+    steps:
+      - run: jq -r '[.include[].tag] | unique[]' <<<"$MATRIX" | while read -r tag; do ./tag.sh "$tag"; done
+        shell: bash # With pipefail.
+        env:
+          MATRIX: ${{ needs.plan.outputs.matrix }}
+  publish:
+    needs: [plan, tag]
     strategy:
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
-      - run: ./release.sh "$NAME" "$TAG"
+      - run: ./publish.sh "$NAME" "$VERSION"
         env:
           NAME: ${{ matrix.name }}
-          TAG: ${{ matrix.tag }}
+          VERSION: ${{ matrix.version }}
 ```
 
 Each value is one line whatever is in it, and a crate name has only letters, digits, `-` and `_`, or it is an error.
@@ -109,9 +119,12 @@ The rules of the table above hold for each crate, and these:
 
 - A crate that can't be published (`publish = false` or `[]`, its own or the workspace's, or no version) is always
   skipped.
-- A crate that takes the workspace's version (`version.workspace = true`) follows the root: it has the root's version
-  before and after, and the root's tag, in `--tag-format`. So does the root package, unless `[workspace.package]` has a
-  version and the package another of its own. Crates that follow share one tag: make it once.
+- A crate that takes the workspace's version (`version.workspace = true`) follows the root: it is released with the
+  root's version, under the root's tag, in `--tag-format`. So does the root package, unless `[workspace.package]` has a
+  version and the package another of its own.
+- A crate that starts to follow the root is judged from the version it had itself. At that same version it isn't
+  released again. At another one, the change has to raise the root's version too: otherwise it is an error, because the
+  root's release was made, or given up, without this crate.
 - Any other crate has a tag of its own, `{name}-v{version}` unless `--crate-tag-format` says otherwise. That format has
   `{name}` once, then `{version}` once, and right before `{version}` something that isn't a digit. A crate's first
   release needs no earlier tag. But a tag that looks like the crate's in another format (`core/1.1.0`, `core@1.1.0`)
@@ -119,12 +132,14 @@ The rules of the table above hold for each crate, and these:
 - On a release branch, only crates whose version changed are rehearsed for the branch's name. A changed `--build-path`
   rehearses every crate that can be published.
 
-The version before comes from the crate's manifest at `--before`, or at the merge base. Only manifests that the change
-touched are read there: a crate with a version of its own whose manifest didn't change has the version it had. A crate
-is known by its name, so one that moved to another directory isn't new, and one that was renamed is.
+The version before is what the crate's own manifest came to at `--before`, or at the merge base: the version written in
+it, or the one of the workspace it was in. Only manifests that the change touched are read from there, as the others
+are the same in the checkout. A crate is known by its name. One that moved to another directory, became the root package
+or came from another workspace of the repository isn't new; one that was renamed is. A new crate that follows the root
+has the root's version before as its `before`: it goes out with the root's next release.
 
 Whatever can't be known is an error (exit 2), and nothing is printed for the other crates either: a member that can't
-be found or read, a manifest at `--before` that can't be read, a version that went down, a publishable member's manifest
+be found or read, a crate's manifest at `--before` that can't be read, a version that went down, a publishable member's manifest
 that isn't a file in `HEAD` (behind a symbolic link, in a submodule, not committed), a shallow clone or a sparse
 checkout. The members are found in the checkout as above, which reads each one's manifest.
 

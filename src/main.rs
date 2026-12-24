@@ -831,10 +831,13 @@ fn decide_crates(
         touched_manifests(root, before)?
     };
     let texts = blob_bytes(root, blobs)?;
-    let previous = crates::previous(&text, &packages, &touched, |path| -> anyhow::Result<String> {
+    let earlier = |path: &str| -> anyhow::Result<String> {
         let bytes = texts.get(path).with_context(|| format!("{path} wasn't a file at {before}"))?;
         String::from_utf8(bytes.clone()).ok().with_context(|| format!("{path} at {before} isn't UTF-8"))
-    })?;
+    };
+    let mut listed = 0;
+    let dirs = |dir: &str| if root.join(dir).is_dir() { directories(&root.join(dir), &mut listed) } else { Ok(Vec::new()) };
+    let previous = crates::previous(&packages, &touched, earlier, |path| read_if_there(&root.join(path)), dirs)?;
     let decided = crates::decide_all(&packages, &previous, &local_tags(root)?, root_format, crate_format, pull_request)?;
     print!("{}", crates::output(&decided));
     Ok(ExitCode::SUCCESS)
@@ -864,11 +867,24 @@ fn ensure_committed(root: &Path, manifests: &[String]) -> anyhow::Result<()> {
 /// What happened to each manifest, and the blob of each that was a file before, by their paths.
 type TouchedManifests = (BTreeMap<String, crates::Touch>, BTreeMap<String, String>);
 
-/// The `Cargo.toml` files under `root` that differ between the commit `before` and the checkout.
+/// `path`, from the top of the repository, as a path from the directory `root` below it: `../a` for `a` and `sub/`.
+fn from_root(root: &str, path: &str) -> String {
+    let (mut root, mut path) = (root, path);
+    while let (Some((a, root_rest)), Some((b, path_rest))) = (root.split_once('/'), path.split_once('/'))
+        && a == b
+    {
+        (root, path) = (root_rest, path_rest);
+    }
+    "../".repeat(root.matches('/').count()) + path
+}
+
+/// The `Cargo.toml` files of the repository that differ between the commit `before` and the checkout, by their paths
+/// from `root`: a crate, or the whole workspace, can come from outside it.
 fn touched_manifests(root: &Path, before: &str) -> anyhow::Result<TouchedManifests> {
-    let args =
-        ["diff", "--raw", "--no-renames", "--no-abbrev", "--relative", "-z", "--end-of-options", before, "--", ":(glob)**/Cargo.toml"];
-    let raw = git(root, &args)?;
+    let args = ["diff", "--raw", "--no-renames", "--no-abbrev", "--no-relative", "-z", "--end-of-options", before, "--"];
+    let raw = git(root, &[args.as_slice(), &[":(top,glob)**/Cargo.toml"]].concat())?;
+    let below = git(root, &["rev-parse", "--show-prefix"])?;
+    let below = below.strip_suffix('\n').unwrap_or(&below);
     let fields: Vec<&str> = raw.split_terminator('\0').collect();
     let (mut touched, mut blobs) = (BTreeMap::new(), BTreeMap::new());
     for pair in fields.chunks(2) {
@@ -881,10 +897,11 @@ fn touched_manifests(root: &Path, before: &str) -> anyhow::Result<TouchedManifes
             "M" | "T" => crates::Touch::Changed,
             _ => bail!("git diff --raw: {} has the status `{status}`", path.escape_debug()),
         };
-        touched.insert((*path).to_owned(), touch);
+        let path = from_root(below, path);
         if old_mode.starts_with("100") {
-            blobs.insert((*path).to_owned(), old_blob.to_owned());
+            blobs.insert(path.clone(), old_blob.to_owned());
         }
+        touched.insert(path, touch);
     }
     Ok((touched, blobs))
 }

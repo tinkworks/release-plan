@@ -2994,6 +2994,119 @@ fn per_crate_knows_a_crate_that_moved() {
     assert_eq!((code, crates.last().map(String::as_str)), (Some(0), Some("b skip b-v1.0.0")), "not a first version");
 }
 
+/// What a push says of the change from the files `before`, tagged with `tags`, to `after`: `name before mode tag` of
+/// each crate, or the error.
+fn per_crate_change(name: &str, before: &[(&str, &str)], tags: &[&str], after: &[(&str, &str)]) -> Result<Vec<String>, String> {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("mkdir");
+    git(&root, &["init", "-q"]);
+    for (path, text) in before {
+        write(&root, path, text);
+    }
+    commit(&root);
+    for tag in tags {
+        git(&root, &["tag", tag]);
+    }
+    for (path, _) in before {
+        std::fs::remove_file(root.join(path)).expect("rm");
+    }
+    for (path, text) in after {
+        write(&root, path, text);
+    }
+    commit(&root);
+    let out = Command::new(env!("CARGO_BIN_EXE_release-plan")).arg("-C").arg(&root).args(PER_CRATE).output().expect("run release-plan");
+    if !out.status.success() {
+        assert_eq!((out.status.code(), out.stdout.len()), (Some(2), 0));
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    let stdout = String::from_utf8(out.stdout).expect("UTF-8");
+    let crates = stdout.lines().find_map(|l| l.strip_prefix("crates=")).expect("crates");
+    let crates: serde_json::Value = serde_json::from_str(crates).expect("JSON");
+    let text = |c: &serde_json::Value, key: &str| c[key].as_str().unwrap_or("none").to_owned();
+    let row = |c| format!("{} {} {} {}", text(c, "name"), text(c, "before"), text(c, "mode"), text(c, "tag"));
+    Ok(crates.as_array().expect("a list").iter().map(row).collect())
+}
+
+/// `crates/a` and `crates/b`, and the version they can take.
+fn root_at(version: &str) -> String {
+    format!("[workspace]\nmembers = [\"crates/*\"]\n[workspace.package]\n{version}\n")
+}
+
+#[test]
+fn regression_131_a_crate_that_takes_the_workspaces_new_version_at_its_own_is_not_released() {
+    let (own, follows) = (package("a", "version = \"1.0.0\""), package("a", "version.workspace = true"));
+    let b = package("b", "version = \"1.0.0\"");
+    let (before, after) = (root_at(""), root_at("version = \"1.0.0\""));
+    let change = |name: &str, tags: &[&str]| {
+        let before = [("Cargo.toml", before.as_str()), ("crates/a/Cargo.toml", &own), ("crates/b/Cargo.toml", &b)];
+        let after = [("Cargo.toml", after.as_str()), ("crates/a/Cargo.toml", &follows), ("crates/b/Cargo.toml", &b)];
+        per_crate_change(name, &before, tags, &after)
+    };
+    let want = ["a 1.0.0 skip v1.0.0", "b 1.0.0 skip b-v1.0.0"].map(str::to_owned).to_vec();
+    assert_eq!(change("follow_same", &["v0.5.0", "a-v1.0.0", "b-v1.0.0"]).as_ref(), Ok(&want));
+    assert_eq!(change("follow_same_no_root_tag", &["a-v1.0.0", "b-v1.0.0"]).as_ref(), Ok(&want));
+    assert_eq!(change("follow_same_no_tag", &[]).as_ref(), Ok(&want));
+}
+
+#[test]
+fn regression_131_a_crate_raised_to_a_workspace_version_that_is_out_is_refused() {
+    let root = root_at("version = \"2.0.0\"");
+    let (own, follows) = (package("a", "version = \"0.5.0\""), package("a", "version.workspace = true"));
+    let b = package("b", "version.workspace = true");
+    let before = [("Cargo.toml", root.as_str()), ("crates/a/Cargo.toml", &own), ("crates/b/Cargo.toml", &b)];
+    let after = [("Cargo.toml", root.as_str()), ("crates/a/Cargo.toml", &follows), ("crates/b/Cargo.toml", &b)];
+    let err = per_crate_change("follow_up", &before, &["v2.0.0", "a-v0.5.0"], &after).unwrap_err();
+    assert!(err.contains("a (crates/a/Cargo.toml): it went from 0.5.0 to the root's version, 2.0.0, which stayed the same"), "{err}");
+    // Raised with it, it is part of the root's release.
+    let raised = root_at("version = \"2.1.0\"");
+    let after = [("Cargo.toml", raised.as_str()), ("crates/a/Cargo.toml", &follows), ("crates/b/Cargo.toml", &b)];
+    let decided = per_crate_change("follow_up_raised", &before, &["v2.0.0", "a-v0.5.0"], &after);
+    assert_eq!(decided, Ok(vec!["a 0.5.0 release v2.1.0".into(), "b 2.0.0 release v2.1.0".into()]));
+}
+
+#[test]
+fn regression_131_a_crate_that_goes_down_to_the_workspaces_version_is_refused() {
+    let (old, new) = (root_at("version = \"2.0.0\""), root_at("version = \"2.1.0\""));
+    let (own, follows) = (package("a", "version = \"3.0.0\""), package("a", "version.workspace = true"));
+    let before = [("Cargo.toml", old.as_str()), ("crates/a/Cargo.toml", &own)];
+    let after = [("Cargo.toml", new.as_str()), ("crates/a/Cargo.toml", &follows)];
+    let err = per_crate_change("follow_down", &before, &["v2.0.0", "a-v3.0.0"], &after).unwrap_err();
+    assert!(err.contains("a (crates/a/Cargo.toml): the version went down, 3.0.0 to 2.1.0"), "{err}");
+}
+
+#[test]
+fn regression_131_a_member_that_becomes_the_root_package_is_not_new() {
+    let r = package("r", "version = \"1.0.0\"");
+    let before = [("Cargo.toml", "[workspace]\nmembers = [\"r\"]\n"), ("r/Cargo.toml", &r)];
+    let root = format!("[workspace]\n{r}");
+    let decided = per_crate_change("member_to_root", &before, &["r-v1.0.0", "v0.1.0"], &[("Cargo.toml", &root)]);
+    assert_eq!(decided, Ok(vec!["r 1.0.0 skip v1.0.0".into()]));
+}
+
+#[test]
+fn per_crate_knows_a_workspace_that_moved_with_its_crates() {
+    let root = crates_repo("per_crate_moved_root");
+    git(&root, &["tag", "-d", "v2.0.0"]);
+    git(&root, &["tag", "-d", "b-v1.0.0"]);
+    write(&root, "deep/er/x", "");
+    git(&root, &["mv", "Cargo.toml", "crates", "deep/er/"]);
+    commit(&root);
+    let (code, stderr, crates) = per_crate(&root.join("deep/er"), &PER_CRATE);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(crates, ["a skip a-v1.1.0", "b skip b-v1.0.0", "f skip v2.0.0", "p skip p-v0.2.0"]);
+}
+
+#[test]
+fn per_crate_passes_over_a_deleted_template_when_a_crate_is_new() {
+    let root = root_at("");
+    let (a, b) = (package("a", "version = \"1.0.0\""), package("b", "version = \"0.1.0\""));
+    let before = [("Cargo.toml", root.as_str()), ("crates/a/Cargo.toml", &a), ("tpl/Cargo.toml", "{{x}}")];
+    let after = [("Cargo.toml", root.as_str()), ("crates/a/Cargo.toml", &a), ("crates/b/Cargo.toml", &b)];
+    let want = vec!["a 1.0.0 skip a-v1.0.0".to_owned(), "b none release b-v0.1.0".to_owned()];
+    assert_eq!(per_crate_change("template", &before, &[], &after), Ok(want));
+}
+
 #[test]
 fn per_crate_reads_only_the_touched_manifests_before() {
     let root = crates_repo("per_crate_touched");
@@ -3060,6 +3173,16 @@ fn per_crate_refuses_a_crate_behind_a_symbolic_link() {
     let root = crates_repo("per_crate_link");
     write(&root, "real/l/Cargo.toml", &package("l", "version = \"0.1.0\""));
     std::os::unix::fs::symlink("../real/l", root.join("crates/l")).expect("link");
+    commit(&root);
+    let (code, stderr, _) = per_crate(&root, &PER_CRATE);
+    assert_eq!(code, Some(2));
+    assert!(stderr.contains("crates/l/Cargo.toml isn't a file in HEAD"), "{stderr}");
+    // The manifest itself is the link.
+    std::fs::remove_file(root.join("crates/l")).expect("rm");
+    std::fs::create_dir(root.join("crates/l")).expect("mkdir");
+    std::os::unix::fs::symlink("../../real/l/Cargo.toml", root.join("crates/l/Cargo.toml")).expect("link");
+    commit(&root);
+    write(&root, "real/l/Cargo.toml", &package("l", "version = \"0.2.0\""));
     commit(&root);
     let (code, stderr, _) = per_crate(&root, &PER_CRATE);
     assert_eq!(code, Some(2));
