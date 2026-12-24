@@ -1,7 +1,7 @@
 # Tried on five public repositories
 
 release-plan's answers for the last 20 releases of five Rust repositories it wasn't written for, beside what each
-repository did. Run on 2026-12-23 on an Apple M3 Max with release-plan built from c33028e (0.4.10, not released yet), on
+repository did. Run on 2026-12-23 on an Apple M3 Max with release-plan built from c33028e (main after 0.4.9), on
 local clones: nothing was pushed to or opened on those repositories, and none of their code was built or run.
 
 | Repository | At | Shape | Version judged | Tags |
