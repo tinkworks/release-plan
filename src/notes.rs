@@ -1,6 +1,8 @@
 //! Release notes text: a changelog section, the commits since the previous tag, and the install text the
 //! repository supplies. No git, files or clock: the caller runs `git` and reads the files.
 
+use crate::Error;
+
 /// What the notes are made of.
 #[derive(Clone, Copy, Debug)]
 pub struct Notes<'a> {
@@ -10,8 +12,48 @@ pub struct Notes<'a> {
     pub prev: Option<&'a str>,
     /// The commits since it, newest first: (short SHA, subject).
     pub commits: &'a [(String, String)],
-    /// The install and verify text, repository-specific; left out when `None`.
+    /// The install and verify text, repository-specific, its placeholders filled in ([`fill`]); left out when `None`.
     pub install: Option<&'a str>,
+}
+
+/// The install text with its placeholders filled in: `{name}`, `{version}` and `{tag}`. `{{` and `}}` are the braces
+/// themselves, so a shell's `${version}` is written `${{version}}`.
+///
+/// # Errors
+///
+/// Any other placeholder, a brace that is neither, or `{name}` when there is no `name`. A placeholder that stays would
+/// be published as it is.
+pub fn fill(text: &str, name: Option<&str>, version: &str, tag: &str) -> Result<String, Error> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(['{', '}']) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let refused = |why: String| Error(format!("line {}: {why}", text[..text.len() - rest.len()].matches('\n').count() + 1));
+        if rest.starts_with("{{") || rest.starts_with("}}") {
+            out.push_str(&rest[..1]);
+            rest = &rest[2..];
+            continue;
+        }
+        let end = rest[1..].find(['{', '}', '\n']).map(|i| i + 1).filter(|&end| rest.starts_with('{') && rest[end..].starts_with('}'));
+        let Some(end) = end else {
+            return Err(refused(format!("a `{0}` on its own: write `{0}{0}` for the brace itself", &rest[..1])));
+        };
+        out.push_str(match &rest[1..end] {
+            "name" => name.ok_or_else(|| refused("{name}, and the root Cargo.toml has no package name".into()))?,
+            "version" => version,
+            "tag" => tag,
+            other => {
+                let other = other.escape_debug();
+                return Err(refused(format!(
+                    "{{{other}}} isn't a placeholder: they are {{name}}, {{version}} and {{tag}}, and `{{{{` and `}}}}` are the braces themselves"
+                )));
+            }
+        });
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 /// The notes, as `notes.sh` wrote them: the changelog section, then the changes, then the install text.
@@ -69,5 +111,35 @@ mod tests {
         // A section and an install text without their final newline still end in one.
         let tight = render(&Notes { section: "- s", prev: None, commits: &[], install: Some("i") });
         assert_eq!(tight, "- s\n\n## Changes\n\n\ni\n");
+    }
+
+    #[test]
+    fn placeholders_are_filled_in_and_double_braces_are_braces() {
+        let filled = |text: &str| fill(text, Some("my-tool"), "0.1.0", "v0.1.0").unwrap();
+        assert_eq!(filled("get/{tag}/{name}-{version}.tar.gz\n"), "get/v0.1.0/my-tool-0.1.0.tar.gz\n");
+        assert_eq!(filled("no braces, é\n"), "no braces, é\n");
+        assert_eq!(filled("${{version}} f() {{ :; }}"), "${version} f() { :; }");
+        assert_eq!(filled("{{{version}}} {{{{ }}}}"), "{0.1.0} {{ }}");
+        assert_eq!(filled("a-${version}"), "a-$0.1.0", "only double braces keep the shell's");
+        assert_eq!(fill("{version}", None, "0.1.0", "v0.1.0").unwrap(), "0.1.0", "a name is needed only where it is used");
+    }
+
+    #[test]
+    fn what_isnt_a_placeholder_is_refused_by_name_and_line() {
+        let refused = |text: &str| fill(text, None, "0.1.0", "v0.1.0").unwrap_err().to_string();
+        for (text, want) in [
+            ("a\n\n{repo}", "line 3: {repo} isn't a placeholder"),
+            ("{Version}", "line 1: {Version} isn't a placeholder"),
+            ("{ version }", "line 1: { version } isn't a placeholder"),
+            ("{}", "line 1: {} isn't a placeholder"),
+            ("{name}", "line 1: {name}, and the root Cargo.toml has no package name"),
+            ("{version}\n{", "line 2: a `{` on its own"),
+            ("{version\n}", "line 1: a `{` on its own"),
+            ("{a{version}", "line 1: a `{` on its own"),
+            ("}", "line 1: a `}` on its own"),
+            ("{{version}", "line 1: a `}` on its own"),
+        ] {
+            assert!(refused(text).starts_with(want), "{text:?}: {}", refused(text));
+        }
     }
 }
