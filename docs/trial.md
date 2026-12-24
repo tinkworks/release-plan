@@ -80,7 +80,8 @@ failed: the lockfile no longer fit. Fixed since ([#126](https://github.com/tinkw
 ## Run it again
 
 [`scripts/replay.sh`](../scripts/replay.sh) prints one line for each release, from a full clone and into a new directory.
-Later releases move the window of 20.
+Later releases move the window of 20. `scope` now refuses a `--root` below the top of the repository
+([#128](https://github.com/tinkworks/release-plan/issues/128)), so it is an error for rustls and gix.
 
 ```bash
 cargo build --release

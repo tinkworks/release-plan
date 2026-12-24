@@ -819,6 +819,30 @@ fn scope_refuses_a_symlink_and_a_mode_change() {
     assert_eq!((code, out.as_str()), (Some(0), "only=false\nwhy=README.md: its mode changes, 100644 to 100755\n"));
 }
 
+/// It judged the top's files whatever `--root` was, and blamed `Cargo.lock` for a pure bump of the package below.
+#[test]
+fn regression_128_scope_refuses_a_root_below_the_top() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scope-below");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("tool")).expect("mkdir");
+    git(&root, &["init", "-q"]);
+    std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"tool\"]\n").expect("write");
+    for version in ["0.1.0", "0.1.1"] {
+        std::fs::write(root.join("tool/Cargo.toml"), format!("[package]\nname = \"tool\"\nversion = \"{version}\"\n")).expect("write");
+        std::fs::write(root.join("Cargo.lock"), format!("version = 4\n\n[[package]]\nname = \"tool\"\nversion = \"{version}\"\n"))
+            .expect("write");
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", version]);
+    }
+    let scope = ["scope", "--base", "HEAD^", "--head", "HEAD"];
+    let (code, out, err) = release_plan_err(&root.join("tool"), &scope);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("only the package at the top of the repository, and --root is below it, in tool/"), "{err}");
+    // At the top it still answers, and a member's own version isn't the one it judges.
+    let (code, out, err) = release_plan_err(&root, &scope);
+    assert!(code == Some(0) && out.starts_with("only=false\n"), "{out}{err}");
+}
+
 /// Runs the binary in `root`; returns its exit code, stdout and stderr.
 fn release_plan_err(root: &Path, args: &[&str]) -> (Option<i32>, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_release-plan")).arg("-C").arg(root).args(args).output().expect("run release-plan");
