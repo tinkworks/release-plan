@@ -34,6 +34,7 @@ Decides what a push, tag or pull request would release, before anything builds.
   from `cargo metadata` and sparse-index text, and the trusted-publishing token answers. No I/O; `main.rs` runs
   cargo and reads the index.
 - `src/main.rs`: the commands, a user of the library, and all that clap and anyhow are for. Gathers the facts from git.
+- `docs/trial.md`: its answers for the releases of five public repositories; `scripts/replay.sh` prints them again.
 
 A wrong release can't be fixed forward. If a fact is missing, exit 2 and say which; never guess. Every rule in
 `decide` has a test for the case on each side of it.
