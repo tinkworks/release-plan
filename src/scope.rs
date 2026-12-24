@@ -8,6 +8,7 @@
 //!   file is read as TOML, every other key has to be equal, and the only lines that differ are those versions' own.
 //! - `Cargo.lock`: the version of the package's own entry (its name, no `source`) goes up to an X.Y.Z version, on its
 //!   own line; in a virtual workspace all its no-source entries go up together; every other entry and key is equal.
+//!   [`why_not_shared`] knows which crates share the root package's version, and wants exactly what a bump writes.
 //! - `README.md`: lines that differ only in the package's `name@X.Y.Z` pins (a virtual workspace's own crates' pins),
 //!   each going up.
 //! - `binary.json`: added or changed to exactly the copy the caller gives, such as the release tag's. Without one, any
@@ -22,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use semver::Version;
 use toml::{Table, Value};
 
-use crate::manifest;
+use crate::{bump, manifest};
 
 /// A `Cargo.lock` can be larger than a manifest; this is still far above real ones.
 pub(crate) const MAX_LOCK_BYTES: usize = 16 << 20;
@@ -61,7 +62,26 @@ pub fn why_not(changes: &[Change], name: Option<&str>, binary_json: Option<&str>
         return Some("it changes nothing".into());
     }
     let workspace = if name.is_none() { workspace_context(changes) } else { None };
-    changes.iter().find_map(|c| why_not_one(c, name, workspace.as_ref(), binary_json))
+    changes.iter().find_map(|c| why_not_one(c, name, None, workspace.as_ref(), binary_json))
+}
+
+/// The crates of a workspace whose root is a package that move with the root's version.
+#[derive(Clone, Copy, Debug)]
+pub struct Shared<'a> {
+    /// Their names, as [`members::sharing`](crate::members::sharing) finds them.
+    pub names: &'a [String],
+    /// The root's version after the change.
+    pub version: &'a Version,
+}
+
+/// [`why_not`] for the package `name` whose version other crates of its workspace may share: `Cargo.lock` has to be
+/// exactly what [`bump::shared_lockfile`] writes for them. To have an unchanged `Cargo.lock` checked too, give it as
+/// a change with the same text before and after.
+pub fn why_not_shared(changes: &[Change], name: &str, shared: Shared<'_>, binary_json: Option<&str>) -> Option<String> {
+    if changes.is_empty() {
+        return Some("it changes nothing".into());
+    }
+    changes.iter().find_map(|c| why_not_one(c, Some(name), Some(shared), None, binary_json))
 }
 
 /// A virtual workspace bump has a `Cargo.toml` change with `[workspace]` and no root `[package].name`; its own
@@ -103,7 +123,13 @@ fn workspace_context(changes: &[Change]) -> Option<Workspace> {
 }
 
 #[expect(clippy::case_sensitive_file_extension_comparisons, reason = "git's paths are exact: `X.MD` is another file")]
-fn why_not_one(c: &Change, name: Option<&str>, workspace: Option<&Workspace>, binary_json: Option<&str>) -> Option<String> {
+fn why_not_one(
+    c: &Change,
+    name: Option<&str>,
+    shared: Option<Shared<'_>>,
+    workspace: Option<&Workspace>,
+    binary_json: Option<&str>,
+) -> Option<String> {
     let path = c.path.as_str();
     let (status, old_mode, new_mode) = (c.status, c.old_mode.as_str(), c.new_mode.as_str());
     if status == 'M' && old_mode != new_mode {
@@ -130,6 +156,15 @@ fn why_not_one(c: &Change, name: Option<&str>, workspace: Option<&Workspace>, bi
     if !matches!(new_mode, "100644" | "100755") {
         return Some(format!("{path}: mode {new_mode} isn't a file's"));
     }
+    if path == "Cargo.lock"
+        && let Some(Shared { names, version }) = shared
+    {
+        return match bump::shared_lockfile(&c.old, names, version) {
+            Ok(want) if want == c.new => None,
+            Ok(_) => Some(format!("{path}: not what a bump to {version} writes")),
+            Err(e) => Some(format!("{path}: a bump to {version} can't write it: {e}")),
+        };
+    }
     let ok = match (path, name) {
         ("Cargo.toml", _) => manifest_ok(&c.old, &c.new),
         ("Cargo.lock", Some(name)) => lock_ok(&c.old, &c.new, name),
@@ -148,7 +183,7 @@ pub(crate) fn is_release(text: &str) -> bool {
 }
 
 /// Whether a version went up to one written as X.Y.Z, or stayed as it was.
-fn went_up(old: Option<&Value>, new: Option<&Value>) -> bool {
+pub(crate) fn went_up(old: Option<&Value>, new: Option<&Value>) -> bool {
     if old == new {
         return true;
     }
@@ -240,7 +275,7 @@ fn mask_version_literal(line: &str) -> Option<String> {
 /// Whether the lines that differ are, on both sides, lines whose only difference is a quoted version literal (a
 /// version line or an internal dependency's `version = "..."`). Only lines are compared, so a file that gained or lost
 /// one is no.
-fn only_version_lines(old: &str, new: &str) -> bool {
+pub(crate) fn only_version_lines(old: &str, new: &str) -> bool {
     let (a, b): (Vec<&str>, Vec<&str>) = (old.split('\n').collect(), new.split('\n').collect());
     a.len() == b.len()
         && a.iter()

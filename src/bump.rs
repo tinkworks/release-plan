@@ -1,11 +1,12 @@
 //! The bump pull request after a release: the version `main` moves to, and that version written into `Cargo.toml`,
 //! `Cargo.lock` and the README's pins. A virtual workspace moves its `workspace.package.version`, its internal path
-//! dependency pins and every own `Cargo.lock` entry together. No git, no files.
+//! dependency pins and every own `Cargo.lock` entry together. When the root is a package, the `Cargo.lock` entries of the
+//! crates that share its version move with it. No git, no files.
 //!
 //! Versions are read from the parsed TOML. The text is edited only on the version's own line, and every edit is then
 //! checked as [`crate::scope`] checks a bump pull request: what it can't write as a bump is an error.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use semver::Version;
 use toml::Value;
@@ -26,19 +27,23 @@ pub fn next_version(main: &Version, released: &Version) -> Result<Version, Error
     Ok(main.clone().max(Version::new(released.major, released.minor, patch)))
 }
 
-/// Replaces a `key = "<value>"` line's value with `new`, keeping its quotes, spacing and comment. With `only`, only a
-/// line whose value is exactly that.
-fn set_value(line: &str, key: &str, only: Option<&str>, new: &str) -> Option<String> {
+/// Where the value of a `key = "<value>"` line is, without its quotes; `None` for any other line.
+fn value_range(line: &str, key: &str) -> Option<std::ops::Range<usize>> {
     let rest = line.trim_start().strip_prefix(key)?;
     let rest = rest.trim_start().strip_prefix('=')?.trim_start();
     let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
-    let value_start = line.len() - rest.len() + 1;
-    let value_len = line[value_start..].find(quote)?;
-    let value = &line[value_start..value_start + value_len];
-    if only.is_some_and(|only| only != value) {
+    let start = line.len() - rest.len() + 1;
+    Some(start..start + line[start..].find(quote)?)
+}
+
+/// Replaces a `key = "<value>"` line's value with `new`, keeping its quotes, spacing and comment. With `only`, only a
+/// line whose value is exactly that.
+fn set_value(line: &str, key: &str, only: Option<&str>, new: &str) -> Option<String> {
+    let value = value_range(line, key)?;
+    if only.is_some_and(|only| only != &line[value.clone()]) {
         return None;
     }
-    Some([&line[..value_start], new, &line[value_start + value_len..]].concat())
+    Some([&line[..value.start], new, &line[value.end..]].concat())
 }
 
 /// The name of a `[header]` line, with the spaces around its dots dropped; `None` for any other line.
@@ -220,26 +225,47 @@ pub fn version_problems(text: &str, version: &Version) -> Vec<String> {
     problems
 }
 
-/// `Cargo.lock` with the version of `name`'s own entry (no `source`) set to `version`.
+/// `Cargo.lock` with the version of `name`'s own entry (no `source`) set to `version`: [`shared_lockfile`] for a package
+/// whose version no other crate shares.
 ///
 /// # Errors
 ///
-/// When the lock file can't be read, has no one entry of `name`'s own, or the result would be more than a bump.
+/// As [`shared_lockfile`].
 pub fn lockfile(text: &str, name: &str, version: &Version) -> Result<String, Error> {
-    let own_version = |text: &str| -> Result<Option<String>, Error> {
-        let mut lock = manifest::parse_at_most(text, scope::MAX_LOCK_BYTES)?;
-        let entry = scope::own_entry(&mut lock, name).ok_or_else(|| Error(format!("Cargo.lock has no one entry of {name}'s own")))?;
-        Ok(entry.as_ref().and_then(Value::as_str).map(str::to_owned))
-    };
+    shared_lockfile(text, &[name.to_owned()], version)
+}
+
+/// `Cargo.lock` with the versions of the own entries (no `source`) of `names`, the crates that share the root's version
+/// ([`members::sharing`](crate::members::sharing)), set to `version`. Every other entry stays as it is.
+///
+/// # Errors
+///
+/// When the lock file can't be read, has no one entry of a name's own, has another package of a name that moves (then
+/// the version is also written where others depend on it), or the result would be more than a bump.
+pub fn shared_lockfile(text: &str, names: &[String], version: &Version) -> Result<String, Error> {
+    let names: BTreeSet<&str> = names.iter().map(String::as_str).collect();
     let new = version.to_string();
-    if own_version(text)?.as_deref() == Some(new.as_str()) {
+    let mut before = manifest::parse_at_most(text, scope::MAX_LOCK_BYTES)?;
+    let old_versions = pop_versions(&mut before, &names)?;
+    let is_new = |v: &Option<Value>| v.as_ref().and_then(Value::as_str) == Some(new.as_str());
+    if old_versions.values().all(is_new) {
         return Ok(text.to_owned());
     }
-    // Each `[[package]]` entry, then its lines: edit the version line of the one with this name and no source.
+    for package in before.get("package").and_then(Value::as_array).into_iter().flatten() {
+        if package.get("source").is_some()
+            && let Some(name) = package.get("name").and_then(Value::as_str)
+            && old_versions.get(name).is_some_and(|v| !is_new(v))
+        {
+            return Err(Error(format!(
+                "Cargo.lock has another package named {name}, so {name}'s version isn't only on its own line: move it with `cargo update --workspace`"
+            )));
+        }
+    }
+    // Each `[[package]]` entry, then its lines: edit the version line of those with one of the names and no source.
     let mut out = String::with_capacity(text.len() + 8);
     let mut entry: Vec<&str> = Vec::new();
     let flush = |entry: &mut Vec<&str>, out: &mut String| {
-        let own = entry.iter().any(|l| set_value(l, "name", Some(name), name).is_some())
+        let own = entry.iter().any(|l| value_range(l, "name").is_some_and(|name| names.contains(&l[name])))
             && !entry.iter().any(|l| l.trim_start().starts_with("source"));
         let mut done = false;
         for line in entry.drain(..) {
@@ -259,10 +285,33 @@ pub fn lockfile(text: &str, name: &str, version: &Version) -> Result<String, Err
         entry.push(line);
     }
     flush(&mut entry, &mut out);
-    if own_version(&out)?.as_deref() != Some(new.as_str()) || !scope::lock_ok(text, &out, name) {
-        return Err(Error(format!("can't move {name}'s version in Cargo.lock to {new} on its own line")));
+    let mut after = manifest::parse_at_most(&out, scope::MAX_LOCK_BYTES)?;
+    let new_versions = pop_versions(&mut after, &names)?;
+    if let Some((name, _)) = new_versions.iter().find(|(name, v)| !is_new(v) || !scope::went_up(old_versions[*name].as_ref(), v.as_ref())) {
+        return Err(Error(format!("can't move {name}'s version in Cargo.lock up to {new} on its own line")));
+    }
+    if before != after || !scope::only_version_lines(text, &out) {
+        return Err(Error(format!("can't move the version in Cargo.lock to {new} and nothing else")));
     }
     Ok(out)
+}
+
+/// Removes the versions of the own entries (no `source`) of `names` and returns them by name.
+fn pop_versions(lock: &mut toml::Table, names: &BTreeSet<&str>) -> Result<BTreeMap<String, Option<Value>>, Error> {
+    let mut versions = BTreeMap::new();
+    let packages = lock.get_mut("package").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_table_mut);
+    for package in packages.filter(|p| !p.contains_key("source")) {
+        if let Some(name) = package.get("name").and_then(Value::as_str).filter(|name| names.contains(name)).map(str::to_owned) {
+            let version = package.remove("version");
+            if versions.insert(name.clone(), version).is_some() {
+                return Err(Error(format!("Cargo.lock has more than one entry of {name}'s own")));
+            }
+        }
+    }
+    match names.iter().find(|name| !versions.contains_key(**name)) {
+        Some(name) => Err(Error(format!("Cargo.lock has no entry of {name}'s own"))),
+        None => Ok(versions),
+    }
 }
 
 /// The names of the workspace's own crates in `Cargo.lock`: every `[[package]]` entry with no `source`.
@@ -440,6 +489,30 @@ mod tests {
         assert!(lockfile(&old, "other", &v("0.4.1")).is_err());
         let twice = format!("{old}\n[[package]]\nname = \"my-tool\"\nversion = \"0.1.0\"\n");
         assert!(lockfile(&twice, "my-tool", &v("0.4.1")).is_err());
+    }
+
+    #[test]
+    fn a_shared_version_moves_in_the_entries_named_and_no_other() {
+        let lock = |a: &str, b: &str| {
+            format!(
+                "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"{a}\"\ndependencies = [\n \"b\",\n]\n\n[[package]]\nname = \"b\"\nversion = \"{b}\"\n\n[[package]]\nname = \"c\"\nversion = \"0.4.0\"\n\n[[package]]\nname = \"serde\"\nversion = \"0.4.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+            )
+        };
+        let names = ["a".to_owned(), "b".to_owned()];
+        let shared = |text: &str, version: &str| shared_lockfile(text, &names, &v(version)).map_err(|e| e.to_string());
+        assert_eq!(shared(&lock("0.4.0", "0.4.0"), "0.4.1").unwrap(), lock("0.4.1", "0.4.1"));
+        assert_eq!(shared(&lock("0.4.1", "0.4.0"), "0.4.1").unwrap(), lock("0.4.1", "0.4.1"), "one was left behind");
+        assert_eq!(shared_lockfile(&lock("0.4.0", "0.4.0"), &[], &v("0.4.1")).unwrap(), lock("0.4.0", "0.4.0"));
+        assert_eq!(
+            shared(&lock("0.4.0", "0.5.0"), "0.4.1").unwrap_err(),
+            "can't move b's version in Cargo.lock up to 0.4.1 on its own line"
+        );
+        let without = lock("0.4.0", "0.4.0").replace("name = \"b\"", "name = \"x\"");
+        assert_eq!(shared(&without, "0.4.1").unwrap_err(), "Cargo.lock has no entry of b's own");
+        // With two packages of one name, others depend on `b 0.4.0`: that would be left behind.
+        let published = lock("0.4.0", "0.4.0").replace(" \"b\",", " \"b 0.4.0\",").replace("name = \"serde\"", "name = \"b\"");
+        let why = shared(&published, "0.4.1").unwrap_err();
+        assert!(why.starts_with("Cargo.lock has another package named b"), "{why}");
     }
 
     const WORKSPACE_MANIFEST: &str = "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\n\n[workspace.package]\nversion = \"{}\"\nedition = \"2024\"\n\n[workspace.dependencies]\nalpha = { path = \"crates/alpha\", version = \"={}\" }\nbeta = { path = \"crates/beta\", version = \"={}\" }\nserde = { version = \"1\" }\n\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n";

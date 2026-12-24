@@ -147,6 +147,51 @@ pub fn note(version: &Version, members: &[Member]) -> Option<String> {
     Some(format!("only the root's version, {version}, was judged; {own}: {}", named.join(", ").replace(['\r', '\n'], " ")))
 }
 
+/// The names of the crates that share the root's version, in order, so that a bump of it moves them in `Cargo.lock`: the
+/// members that take the workspace's (`version.workspace = true`), and the root package unless the version written in it
+/// is another. A member with a version written out isn't one, even when the numbers are equal: a bump leaves its
+/// manifest as it is, and Cargo wants the manifest's version in `Cargo.lock`. `read` and `dirs` are as in
+/// [`own_versions`].
+///
+/// # Errors
+///
+/// As [`own_versions`]; also a root without a version, or a crate that takes the workspace's and has no name.
+pub fn sharing<E: From<Error>>(
+    root: &str,
+    mut read: impl FnMut(&str) -> Result<Option<String>, E>,
+    dirs: impl FnMut(&str) -> Result<Vec<String>, E>,
+) -> Result<Vec<String>, E> {
+    let version = manifest::version(root)?;
+    // `own_versions` finds the members and reads each manifest once: keep what it reads.
+    let mut manifests = Vec::new();
+    let keep = |path: &str| {
+        let text = read(path)?;
+        manifests.extend(text.clone().map(|text| (path.to_owned(), text)));
+        Ok::<_, E>(text)
+    };
+    own_versions(root, &version, keep, dirs)?;
+    let mut names = BTreeSet::new();
+    let mut add = |path: &str, text: &str, is_root: bool| -> Result<(), Error> {
+        let member = manifest::parse(text).map_err(|e| Error(format!("{path}: {e}")))?;
+        let Some(package) = member.get("package") else { return Ok(()) };
+        let shares = match package.get("version") {
+            Some(Value::String(own)) => is_root && *own == version.to_string(),
+            Some(own) => own.get("workspace").and_then(Value::as_bool) == Some(true),
+            None => false,
+        };
+        if shares {
+            let name = package.get("name").and_then(Value::as_str).ok_or_else(|| Error(format!("{path}: the package has no name")))?;
+            names.insert(name.to_owned());
+        }
+        Ok(())
+    };
+    add("Cargo.toml", root, true)?;
+    for (path, text) in &manifests {
+        add(path, text, false)?;
+    }
+    Ok(names.into_iter().collect())
+}
+
 /// `package.name` and `package.version`, when the version is written out here rather than taken from the workspace.
 /// A package without one is 0.0.0 and can't be published, so it has none of its own.
 fn own_version(member: &Table) -> Result<Option<(String, Version)>, Error> {
@@ -470,6 +515,26 @@ mod tests {
             ("crates/d/README.md", "no manifest"),
         ];
         assert_eq!(find(root, &files).unwrap(), ["crates/gix gix 0.91.0"]);
+    }
+
+    #[test]
+    fn only_crates_that_a_bump_of_the_root_moves_share_its_version() {
+        let (b, c, d) = (package("b", "version.workspace = true"), package("c", "version = '1.0.0'"), package("d", ""));
+        let files = [("b/Cargo.toml", b.as_str()), ("c/Cargo.toml", c.as_str()), ("d/Cargo.toml", d.as_str())];
+        let read = |path: &str| -> Result<Option<String>, Error> {
+            Ok(files.iter().find(|(p, _)| *p == path).map(|(_, text)| (*text).to_owned()))
+        };
+        let share = |root: &str| sharing(root, read, |_| Ok(Vec::new())).map_err(|e| e.to_string());
+        let root = |version: &str| {
+            format!("[workspace]\nmembers = ['b', 'c', 'd']\n[workspace.package]\nversion = '1.0.0'\n[package]\nname = 'a'\n{version}\n")
+        };
+        // `c` has the same number, written in its own manifest, which a bump leaves as it is.
+        assert_eq!(share(&root("version.workspace = true")).unwrap(), ["a", "b"]);
+        assert_eq!(share(&root("version = '1.0.0'")).unwrap(), ["a", "b"], "a bump moves both lines of the root manifest");
+        assert_eq!(share(&root("version = '0.9.0'")).unwrap(), ["b"], "the root package's is another");
+        assert_eq!(share("[package]\nname = 'a'\nversion = '1.0.0'\n").unwrap(), ["a"]);
+        assert!(share("[package]\nname = 'a'\n").is_err(), "no version to share");
+        assert!(share("[workspace]\nmembers = ['x']\n[package]\nname = 'a'\nversion = '1.0.0'\n").unwrap_err().contains("not found"));
     }
 
     #[test]

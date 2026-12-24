@@ -819,7 +819,13 @@ fn bump_write(root: &Path, released: &Version) -> anyhow::Result<Bumped> {
     let mut files = vec![("Cargo.toml", text.clone(), bump::manifest(&text, &next).context("Cargo.toml")?)];
     if let Some(lock) = lock {
         let new = match &name {
-            Some(name) => bump::lockfile(&lock, name, &next).context("Cargo.lock")?,
+            Some(_) => {
+                let mut listed = 0;
+                let dirs = |dir: &str| directories(&root.join(dir), &mut listed);
+                let shared = members::sharing(&text, |path| read_if_there(&root.join(path)), dirs)
+                    .context("can't tell which workspace members share the version")?;
+                bump::shared_lockfile(&lock, &shared, &next).context("Cargo.lock")?
+            }
             None => bump::workspace_lockfile(&lock, &next).context("Cargo.lock")?,
         };
         files.push(("Cargo.lock", lock, new));
@@ -2602,11 +2608,65 @@ fn only_versions(root: &Path, base: &str, head: &str, binary_json: Option<&str>)
         }
         changes.push(change);
     }
-    let name = git(root, &["show", "--end-of-options", &format!("{head}:Cargo.toml")]).ok().and_then(|t| manifest::name(&t).ok().flatten());
-    let why = not_text.or_else(|| scope::why_not(&changes, name.as_deref(), binary_json.as_deref()));
+    let manifest = git(root, &["show", "--end-of-options", &format!("{head}:Cargo.toml")]).unwrap_or_default();
+    let name = manifest::name(&manifest).ok().flatten();
+    let binary_json = binary_json.as_deref();
+    let why = not_text.or_else(|| match &name {
+        Some(name) => why_not_package(root, head, &manifest, name, &mut changes, binary_json)
+            .unwrap_or_else(|e| Some(format!("can't tell which crates share the version: {e:#}"))),
+        None => scope::why_not(&changes, None, binary_json),
+    });
     println!("only={}", why.is_none());
     println!("why={}", why.as_deref().unwrap_or("only versions move").replace(['\r', '\n'], " "));
     Ok(ExitCode::SUCCESS)
+}
+
+/// Why `changes` aren't only a bump of the root package `name`, whose manifest at `head` is `manifest`, with the
+/// workspace's crates that share its version.
+fn why_not_package(
+    root: &Path,
+    head: &str,
+    manifest: &str,
+    name: &str,
+    changes: &mut Vec<scope::Change>,
+    binary_json: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    let has = |path: &str| changes.iter().any(|c| c.path == path);
+    // A new version belongs in Cargo.lock too: one that the diff leaves as it is has to have it already.
+    if has("Cargo.toml")
+        && !has("Cargo.lock")
+        && let Some(lock) = text_at(root, head, "Cargo.lock")?
+    {
+        let mode = || "100644".to_owned();
+        changes.push(scope::Change {
+            status: 'M',
+            path: "Cargo.lock".into(),
+            old_mode: mode(),
+            new_mode: mode(),
+            old: lock.clone(),
+            new: lock,
+        });
+    } else if !has("Cargo.lock") {
+        return Ok(scope::why_not(changes, Some(name), binary_json));
+    }
+    // A bump changes no member's manifest, so those at `head` say what they said before it.
+    let dirs = |dir: &str| -> anyhow::Result<Vec<String>> {
+        let tree = format!("{head}:{}", if dir == "." { "" } else { dir });
+        let names = git(root, &["ls-tree", "-d", "-z", "--name-only", "--full-tree", "--end-of-options", &tree])?;
+        Ok(names.split_terminator('\0').map(str::to_owned).collect())
+    };
+    let shared = members::sharing(manifest, |path| text_at(root, head, path), dirs)?;
+    let version = manifest::version(manifest)?;
+    Ok(scope::why_not_shared(changes, name, scope::Shared { names: &shared, version: &version }, binary_json))
+}
+
+/// The text of the file at `path`, from the top of the repository, in the commit `rev`; `None` when it isn't there.
+fn text_at(root: &Path, rev: &str, path: &str) -> anyhow::Result<Option<String>> {
+    match blob_text(root, &format!("{rev}:{path}")) {
+        Ok(text) => Ok(Some(text.with_context(|| format!("{path} isn't UTF-8"))?)),
+        Err(_) if git(root, &["ls-tree", "--name-only", "--full-tree", "--end-of-options", rev, path])?.is_empty() => Ok(None),
+        Err(e) => Err(e).with_context(|| path.to_owned()),
+    }
 }
 
 /// Whether a `--build-path` covers this file: a whole path, or a directory ending in `/`.
