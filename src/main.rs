@@ -428,7 +428,8 @@ enum Cmd {
         /// The commit the notes are for; the tag when unset (a release PR's tag exists only once published).
         #[arg(long)]
         rev: Option<String>,
-        /// A file holding the install and verify text to append.
+        /// A file holding the install and verify text to append. `{name}` (the root package's), `{version}` and `{tag}`
+        /// are filled in, `{{` and `}}` are braces, and any other brace is refused.
         #[arg(long, value_name = "PATH")]
         install: Option<PathBuf>,
         /// The changelog to take the version's section from; `CHANGELOG.md` when it is there.
@@ -2696,7 +2697,9 @@ fn render_notes(
     let package = package_name(root)?;
     let section = read_if_there(&root.join(&changelog))?
         .map_or_else(String::new, |text| fragments::package_section(&text, version, package.as_deref()));
-    let install = install.map(|path| read(&root.join(path))).transpose()?;
+    let install = install
+        .map(|path| notes::fill(&read(&root.join(path))?, package.as_deref(), version, tag).with_context(|| path.display().to_string()))
+        .transpose()?;
     print!("{}", notes::render(&notes::Notes { section: &section, prev: prev.as_deref(), commits: &commits, install: install.as_deref() }));
     Ok(ExitCode::SUCCESS)
 }

@@ -1855,6 +1855,27 @@ fn the_release_helpers_answer_from_the_tree() {
     assert!(out.contains("- Add a thing (") && out.ends_with("## Install\n\nrun it\n"), "{out}");
 }
 
+/// The install text was published as it is, `{version}` and all.
+#[test]
+fn regression_130_notes_fill_in_the_install_text() {
+    let root = tool("notes-placeholders", "0.1.0", "0.0.1");
+    git(&root, &["tag", "v0.1.0"]);
+    let notes = |install: &str| {
+        std::fs::write(root.join("install.md"), install).expect("write");
+        release_plan_err(&root, &["notes", "--tag", "v0.1.0", "--install", "install.md"])
+    };
+    let (code, out, err) = notes("curl -LO https://example.com/{tag}/{name}-{version}.tar.gz\necho ${{HOME}}\n");
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.ends_with("\ncurl -LO https://example.com/v0.1.0/my-tool-0.1.0.tar.gz\necho ${HOME}\n"), "{out}");
+    let (code, out, err) = notes("## Install\n\ngh attestation verify --repo {repo}\n");
+    assert_eq!((code, out.as_str()), (Some(2), ""), "nothing is printed");
+    assert!(err.contains("install.md: line 3: {repo} isn't a placeholder"), "{err}");
+    // The issue's own example: filled in, it would be `a-$0.1.0.tar.gz`.
+    let (code, out, err) = notes("curl -LO https://example.com/{version}/a-${version}.tar.gz\n");
+    assert_eq!((code, out.as_str()), (Some(2), ""), "nothing is printed");
+    assert!(err.contains("install.md: line 1: `${version}`: write `{version}` for the value"), "{err}");
+}
+
 /// `brew --sums <dir>`: every checksum file in it is read, and the archives that are there are checked too.
 #[cfg(unix)]
 #[test]
