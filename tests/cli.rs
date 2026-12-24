@@ -726,6 +726,35 @@ fn regression_127_scope_passes_exactly_the_bump_of_a_shared_version() {
     assert!(out.starts_with("only=false\nwhy=can't tell which crates share the version: "), "{out}");
 }
 
+/// A root package with a version of its own, beside the workspace's: `bump` leaves it, so a change that moves it is no bump.
+#[test]
+fn scope_refuses_a_root_version_that_bump_would_not_write() {
+    let root = shared_workspace("own-root-scope");
+    let manifest = |workspace: &str, package: &str| {
+        let text = SHARED_MANIFEST.replace("0.1.0", workspace);
+        assert_eq!(text.matches("version.workspace = true").count(), 1, "{text}");
+        text.replace("version.workspace = true", &format!("version = \"{package}\""))
+    };
+    let write = |path: &str, text: &str| std::fs::write(root.join(path), text).expect("write");
+    write("Cargo.toml", &manifest("0.1.0", "0.0.9"));
+    write("Cargo.lock", &shared_lock("0.0.9", "0.1.0", "0.1.0"));
+    git(&root, &["commit", "-qam", "base"]);
+    git(&root, &["tag", "base"]);
+    let scope = |toml: &str, b: &str| {
+        git(&root, &["reset", "-q", "--hard", "base"]);
+        write("Cargo.toml", toml);
+        write("Cargo.lock", &shared_lock("0.0.9", b, "0.1.0"));
+        git(&root, &["commit", "-qam", "change"]);
+        let (code, out) = release_plan(&root, &["scope", "--base", "base", "--head", "HEAD"]);
+        assert_eq!(code, Some(0));
+        out
+    };
+    assert_eq!(scope(&manifest("0.1.1", "0.0.9"), "0.1.1"), "only=true\nwhy=only versions move\n", "what `bump` writes");
+    let refused = |version: &str| format!("only=false\nwhy=Cargo.toml: not what a bump to {version} writes\n");
+    assert_eq!(scope(&manifest("0.1.1", "5.0.0"), "0.1.1"), refused("0.1.1"), "both versions move");
+    assert_eq!(scope(&manifest("0.1.0", "5.0.0"), "0.1.0"), refused("0.1.0"), "only the root's own moves");
+}
+
 /// ci-setup's `index.js` reads binary.json to choose which binary to download: tinkworks/release-plan#48.
 #[test]
 fn scope_takes_binary_json_only_as_the_copy_given() {

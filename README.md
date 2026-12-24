@@ -318,7 +318,8 @@ change is one of these, paths from the top of the repository:
 
 - `Cargo.toml`: `package.version` or `workspace.package.version` goes up to an X.Y.Z version, and every internal path
   dependency's `version` in `[workspace.dependencies]` goes up with it to that version, keeping its exact `=` style.
-  Read as TOML, every other key is equal, and the only lines that differ are those versions' own.
+  Read as TOML, every other key is equal, and the only lines that differ are those versions' own. When the root is a
+  package, it is exactly what `bump` writes: a package version that isn't the workspace's stays as it is.
 - `Cargo.lock`: exactly what `bump` writes for the version in `Cargo.toml`: the entries (no `source`) of the package and
   of the members that share its version go up to it, each on its own line. So a `Cargo.lock` that a new version in
   `Cargo.toml` left behind is `only=false`, and so are members at `--head` that can't be read. In a virtual workspace,

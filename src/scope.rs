@@ -74,8 +74,8 @@ pub struct Shared<'a> {
     pub version: &'a Version,
 }
 
-/// [`why_not`] for the package `name` whose version other crates of its workspace may share: `Cargo.lock` has to be
-/// exactly what [`bump::shared_lockfile`] writes for them. To have an unchanged `Cargo.lock` checked too, give it as
+/// [`why_not`] for the package `name` whose version other crates of its workspace may share: `Cargo.toml` has to be
+/// exactly what [`bump::manifest()`] writes, and `Cargo.lock` what [`bump::shared_lockfile`] writes for them. To have an unchanged `Cargo.lock` checked too, give it as
 /// a change with the same text before and after.
 pub fn why_not_shared(changes: &[Change], name: &str, shared: Shared<'_>, binary_json: Option<&str>) -> Option<String> {
     if changes.is_empty() {
@@ -156,10 +156,12 @@ fn why_not_one(
     if !matches!(new_mode, "100644" | "100755") {
         return Some(format!("{path}: mode {new_mode} isn't a file's"));
     }
-    if path == "Cargo.lock"
-        && let Some(Shared { names, version }) = shared
+    // A manifest whose change isn't only versions keeps the plainer reason below.
+    if let Some(Shared { names, version }) = shared
+        && (path == "Cargo.lock" || path == "Cargo.toml" && manifest_ok(&c.old, &c.new))
     {
-        return match bump::shared_lockfile(&c.old, names, version) {
+        let want = if path == "Cargo.lock" { bump::shared_lockfile(&c.old, names, version) } else { bump::manifest(&c.old, version) };
+        return match want {
             Ok(want) if want == c.new => None,
             Ok(_) => Some(format!("{path}: not what a bump to {version} writes")),
             Err(e) => Some(format!("{path}: a bump to {version} can't write it: {e}")),
