@@ -27,7 +27,8 @@ Decides what a push, tag or pull request would release, before anything builds.
   one-time setup, the release pull request's guard and body, and the release archives' names. No I/O;
   `main.rs` runs the tools and reads the files.
 - `src/lock.rs`, `src/pick.rs`, `src/bump.rs`, `src/scope.rs`: the release from green, each a decision from facts and
-  text. `src/model.rs` drives `lock` and `pick` through random sequences against the invariants (tests only).
+  text. When the root is a package, `bump` and `scope` also read every member's manifest, for `members::sharing`.
+  `src/model.rs` drives `lock` and `pick` through random sequences against the invariants (tests only).
 - `src/gather.rs` (only with the `cli` feature): the GitHub API's answers `gather` reads, as the facts `lock` and
   `pick` take. No I/O; `main.rs` runs `gh` and `git` and hands the text over.
 - `src/apicommit.rs` (only with the `cli` feature): the git-data-API tree, commit and ref bodies and the bump pull

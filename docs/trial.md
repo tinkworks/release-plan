@@ -57,17 +57,18 @@ no heading for the version, or nothing under it, at the commit that set the vers
 `scope` is made for a pull request that only moves versions, which most of these release commits aren't. In the 12 it
 passed, the only changes besides `CHANGELOG.md` are the version's lines in `Cargo.toml` and `Cargo.lock`. Most of
 the others also change other files or dependencies, or README lines that aren't `name@X.Y.Z` pins, such as fd's
-`fd_8.7.0_amd64.deb`. Two shapes never pass, even when only versions move:
+`fd_8.7.0_amd64.deb`. Two shapes never passed in this run, even when only versions move:
 
-- a root package whose workspace members share its version, as in nushell: `scope` wants only the root package's entry in
-  `Cargo.lock` to move.
+- a root package whose workspace members share its version, as in nushell: `scope` wanted only the root package's entry in
+  `Cargo.lock` to move. Fixed since ([#127](https://github.com/tinkworks/release-plan/issues/127)); the table is from
+  before.
 - a package below the top of the repository, as in rustls: `scope` reads only the top's `Cargo.toml`, whatever `--root` is.
 
 ## Found beside the replay
 
-`bump --released 0.118.0` on nushell's 0.118.0 raises `Cargo.toml` and one entry in `Cargo.lock`, and leaves the 45 other
+`bump --released 0.118.0` on nushell's 0.118.0 raised `Cargo.toml` and one entry in `Cargo.lock`, and left the 45 other
 crates that share the version at 0.118.0 there. On a two-crate workspace of the same shape, `cargo metadata --locked` then
-fails: the lockfile no longer fits.
+failed: the lockfile no longer fit. Fixed since ([#126](https://github.com/tinkworks/release-plan/issues/126)).
 
 ## Would it fit?
 

@@ -350,9 +350,9 @@ release-plan bump --released 0.4.0
 
 After `v0.4.0` is out, it sets `main`'s version to the higher of its own and `0.4.1`, so a version a pull request
 raised meanwhile is kept, in `Cargo.toml` (`workspace.package.version` or `package.version`) and in the package's own
-entry in `Cargo.lock`, and raises the README's `name@X.Y.Z` pins below `0.4.0` to it. A pin already at or above it
-stays, so an older release's bump written after a newer one's merged never lowers one. A file that isn't there is
-skipped.
+entry in `Cargo.lock` (unless the package's version is written out and isn't the workspace's), and raises the README's
+`name@X.Y.Z` pins below `0.4.0` to it. A pin already at or above it stays, so an older release's bump written after a
+newer one's merged never lowers one. A file that isn't there is skipped.
 `changed` lists what it wrote; empty means `main` carries it all already. The version is read from the parsed TOML and
 edited only on its own `version = "…"` line; what can't be written so, or would be more than a bump by `scope`'s rules,
 is an error, and then nothing is written.
@@ -361,6 +361,11 @@ A virtual workspace (root `Cargo.toml` has `[workspace]` and no `[package]`) mov
 `workspace.package.version`, every internal path dependency's `version` in `[workspace.dependencies]` (keeping an exact
 `=` pin exact and a plain version plain), every no-source `[[package]]` entry in `Cargo.lock` together, and the README
 pins of any of its own crate names.
+
+In a workspace whose root is a package too, every member with `version.workspace = true` moves in `Cargo.lock` with the
+root. A member with a version written out in its own manifest stays, even when the number is the root's: `bump` doesn't
+change that manifest, and `cargo --locked` wants the two to agree. It reads every member's manifest to tell, and one
+that can't be read is an error.
 
 With `--open-pr` it also makes the commit and pull request, through the git data API with `gh`:
 
@@ -390,9 +395,12 @@ change is one of these, paths from the top of the repository. Only the package o
 
 - `Cargo.toml`: `package.version` or `workspace.package.version` goes up to an X.Y.Z version, and every internal path
   dependency's `version` in `[workspace.dependencies]` goes up with it to that version, keeping its exact `=` style.
-  Read as TOML, every other key is equal, and the only lines that differ are those versions' own.
-- `Cargo.lock`: the package's own entry (its name, no `source`) goes up to an X.Y.Z version on its own line; in a
-  virtual workspace, every no-source entry (all its own crates) goes up together; every other entry and key is equal.
+  Read as TOML, every other key is equal, and the only lines that differ are those versions' own. When the root is a
+  package, it is exactly what `bump` writes: a package version that isn't the workspace's stays as it is.
+- `Cargo.lock`: exactly what `bump` writes for the version in `Cargo.toml`: the entries (no `source`) of the package and
+  of the members that share its version go up to it, each on its own line. So a `Cargo.lock` that a new version in
+  `Cargo.toml` left behind is `only=false`, and so are members at `--head` that can't be read. In a virtual workspace,
+  every no-source entry (all its own crates) goes up together. Every other entry and key is equal.
 - `README.md`: lines that differ only in the package's `name@X.Y.Z` pins (in a virtual workspace, any of its own
   crates' pins), each going up.
 - `binary.json`: added or changed to exactly the copy `--binary-json <rev>:<path>` names, byte for byte. A tool may
