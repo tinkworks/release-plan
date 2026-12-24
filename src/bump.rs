@@ -136,7 +136,7 @@ pub fn manifest(text: &str, version: &Version) -> Result<String, Error> {
 
 /// `Cargo.toml` with its version (`workspace.package.version` or `package.version`) set to `version`, and every
 /// internal path dependency in `[workspace.dependencies]` pinned to exactly `=<version>` (crates.io resolves a
-/// published crate's siblings by that pin). Unlike [`manifest`], `version` may be a prerelease: this is the
+/// published crate's siblings by that pin). Unlike [`manifest()`], `version` may be a prerelease: this is the
 /// version a release PR sets, before anything is released.
 ///
 /// # Errors
