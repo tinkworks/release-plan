@@ -294,6 +294,9 @@ pub struct CrateDecision {
 /// them: then nothing is decided for the others either. Also when a crate takes the root's version at another version
 /// than it had, and the root's stayed the same: that release is made already or was given up, without this crate. With
 /// `untagged` that is an error only when the root's version has its tag: otherwise the root's release is still to come.
+///
+/// With `untagged`, a crate that follows the root and has a tag of its own for the version, from before it followed, is
+/// out already. It isn't released again with the root, and its decision names that tag.
 pub fn decide_all(
     packages: &[Package],
     previous: &Previous,
@@ -318,8 +321,16 @@ pub fn decide_all(
     for ((package, before), format) in packages.iter().zip(before).zip(&formats) {
         let Package { name, version, .. } = package;
         let at = |e: Error| at(package, &e);
+        // The crate's own tag for this version, from before it followed the root: it is out, whatever the root's tags say.
+        let mut alone = None;
+        if untagged && package.publish && !package.own_version {
+            alone = Some(crate_format.of(name).map_err(at)?).filter(|own| names.contains(own.name(version).as_str()));
+        }
+        let format = alone.as_ref().unwrap_or(format);
         let tagged = if !package.publish {
             None
+        } else if alone.is_some() {
+            Some(true)
         } else if !untagged && before.as_ref() == Some(version) {
             // Nothing is released, so the tag only adds to the reason.
             Some(names.contains(format.name(version).as_str()))
@@ -337,13 +348,14 @@ pub fn decide_all(
             && before != version
             && root.as_ref() == Some(version)
             && !(untagged && tagged == Some(false))
+            && alone.is_none()
         {
             let why = format!("it went from {before} to the root's version, {version}, which stayed the same: raise the root's too");
             return Err(at(Error(why)));
         }
         let policy = if !untagged || !package.publish {
             Policy::Raised
-        } else if package.own_version {
+        } else if package.own_version || alone.is_some() {
             Policy::Untagged { newest: highest(format, &mut names.iter().copied()) }
         } else {
             let newest = root_newest.get_or_insert_with(|| highest(format, &mut roots_tags().into_iter()));
@@ -444,6 +456,9 @@ fn decide_each(
 /// version in a heading. The crates that follow the root share one release, so theirs is the root's, from the workspace
 /// root, with the root package's name if that follows too. `read` gives the text at a path from the workspace root. It
 /// is asked only for the changelogs that need an entry, so the work doesn't grow with the workspace.
+///
+/// A root package with its own version reads the same file as the crates that follow the workspace's. When both are to be
+/// released at the same version, one entry without a name stands for both.
 ///
 /// # Errors
 ///
@@ -856,6 +871,35 @@ mod tests {
         let joins = [(package("a", "2.0.0", false, true), Some("0.5.0")), (package("f", "2.0.0", false, true), Some("2.0.0"))];
         assert_eq!(decided(&joins, "2.0.0", &["v1.9.0"], None), Ok(vec![release, release]));
         assert!(decided(&joins, "2.0.0", &["v2.0.0"], None).unwrap_err().contains("raise the root's too"));
+    }
+
+    #[test]
+    fn untagged_does_not_release_again_what_is_out_under_the_crates_own_tag() {
+        let decided = |before: &str, tags: &[&str], pull: Option<&PullRequest>| {
+            let packages = [package("a", "2.0.0", false, true), package("f", "2.0.0", false, true)];
+            let before = Previous { root: Some(v("2.0.0")), crates: vec![Some(v(before)), Some(v("2.0.0"))] };
+            let tags: Vec<_> = tags.iter().map(|t| (*t).to_owned()).collect();
+            let all = decide_all(&packages, &before, &tags, &TagFormat::default(), &CrateTagFormat::default(), pull, true);
+            let of = |c: CrateDecision| (c.decision.mode, c.decision.tag, c.decision.why);
+            all.map(|all| all.into_iter().map(of).collect::<Vec<_>>()).map_err(|e| e.to_string())
+        };
+        let row = |mode, tag: &str, why: &str| (mode, tag.to_owned(), why.to_owned());
+        let goes_out = row(Mode::Release, "v2.0.0", "2.0.0 has no tag yet");
+
+        // It had this version itself, now or on an earlier push, or takes it now.
+        let out = row(Mode::Skip, "a-v2.0.0", "the version is still 2.0.0");
+        assert_eq!(decided("2.0.0", &["v1.9.0", "a-v2.0.0"], None), Ok(vec![out, goes_out.clone()]));
+        let out = row(Mode::Skip, "a-v2.0.0", "a-v2.0.0 already exists");
+        assert_eq!(decided("0.5.0", &["v1.9.0", "a-v2.0.0"], None), Ok(vec![out.clone(), goes_out.clone()]));
+        assert_eq!(decided("0.5.0", &["v2.0.0", "a-v2.0.0"], None).unwrap()[0], out, "nothing was missed");
+        let pull = PullRequest { release: false, build_change: None };
+        let modes: Vec<_> = decided("2.0.0", &["v1.9.0", "a-v2.0.0"], Some(&pull)).unwrap().into_iter().map(|d| d.0).collect();
+        assert_eq!(modes, [Mode::Skip, Mode::DryRun]);
+
+        // Its tag for another version, or another crate's for this one, doesn't say it is out.
+        for other in ["a-v1.0.0", "b-v2.0.0"] {
+            assert_eq!(decided("2.0.0", &["v1.9.0", other], None), Ok(vec![goes_out.clone(), goes_out.clone()]), "{other}");
+        }
     }
 
     /// The mode of each crate, for a pushed tag.

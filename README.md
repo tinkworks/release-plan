@@ -138,11 +138,15 @@ The rules of the table above hold for each crate, and these:
 - `manual` rehearses every crate that can be published.
 - `--untagged` releases every crate whose version has no tag, also one that was never meant to go out: give that
   `publish = false`. A crate's version below the highest one among its own tags is an error. A crate that starts to
-  follow the root goes out with the root's version as long as that has no tag.
+  follow the root goes out with the root's version as long as that has no tag, unless the crate has a tag of its own for
+  that version: then it is out already, and is skipped. The other way round the tags can't tell: before a crate that
+  followed the root gets a version of its own, tag the version it is out at in the crate format, or it is released again.
 - `--changelog` is a path from the directory of each crate with a version of its own, `crates/core/CHANGELOG.md` for
   `--changelog CHANGELOG.md`. The crates that follow the root share one release, so their entry is in the root's. A path
   that leads out of the crate's directory is an error: one file for all can't say whose version a heading is. Only the
-  changelogs of the crates that need an entry are read, so one that is missing elsewhere is no error yet.
+  changelogs of the crates that need an entry are read, so one that is missing elsewhere is no error yet. A root package
+  with a version of its own shares the root's changelog with the crates that follow the workspace's version: when both go
+  out at the same version, one entry stands for both.
 
 The version before is what the crate's own manifest came to at `--before`, or at the merge base: the version written in
 it, or the one of the workspace it was in. Only manifests that the change touched are read from there, as the others
