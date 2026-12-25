@@ -3005,6 +3005,17 @@ fn attest_check_reads_who_may_sign_from_the_base() {
     pr.says(1, "attest=rejected\nwhy=the base has no ci/attest-signers.txt\n");
 }
 
+/// Git lists the link as `.cargo`, not as something in `.cargo/`, and cargo reads its configuration through it.
+#[cfg(unix)]
+#[test]
+fn regression_89_attest_check_sees_a_link_in_place_of_a_listed_directory() {
+    let pr = Attested::new("attest-link");
+    std::os::unix::fs::symlink("elsewhere", pr.root.join(".cargo")).expect("symlink");
+    pr.commit("link");
+    pr.publish("fmt,test", "pass");
+    pr.says(0, "attest=ineligible\nwhy=it changes .cargo (how the checks are built)\n");
+}
+
 #[cfg(unix)]
 #[test]
 fn attest_check_gives_no_pass_to_a_change_of_what_a_green_means() {
