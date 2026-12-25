@@ -71,6 +71,12 @@ maintains an old version. Pass it only where:
 - `pr` runs on the merge commit, with `--base HEAD^1`. On the branch itself, one that fell behind has a version that main
   has left.
 
+If your repository raises its version right after a release, to open the next one's development, pass `--raised-ahead` to
+both `push` and `pr`. Then a raise from a version that has its tag to exactly its next patch (0.1.0 to 0.1.1) is a `skip`:
+`0.1.1 opens the next version: v0.1.0 is out`. Every other raise still releases, such as 0.1.1 to 0.2.0. A patch release
+made by such a raise looks the same, so push a tag for it. When main always carries the next version and no raise means a
+release, use [`pick`](#pick) instead.
+
 ### A decision for every crate
 
 `tag`, `push`, `pr` and `manual` take `--per-crate`, for a workspace whose crates are released each at a version of its
@@ -618,7 +624,7 @@ bytes is an error, for the command too. The TOML parser alone can run out of sta
 
 - It decides and publishes nothing.
 - [Tried on five public repositories](docs/trial.md) says where it fits, and where not: `push` takes every raised version
-  for a release, also one raised to open the next version's development.
+  for a release, also one raised to open the next version's development, unless `--raised-ahead` says so.
 
 ## License
 

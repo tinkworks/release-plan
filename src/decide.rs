@@ -212,6 +212,50 @@ pub(crate) fn ensure_covered(version: &Version, c: &Changelog<'_>) -> Result<(),
     }
 }
 
+/// As [`decide_with`], for a repository that raises its version right after a release, to open the next version's
+/// development: a push (or a pull request's merge) that raises the version from one that is out (`before_tagged`: the
+/// version before has its tag) to exactly its next patch isn't a release. Any other raise is one, so a patch release
+/// made by such a raise needs a tag instead.
+///
+/// # Errors
+///
+/// As [`decide_with`].
+pub fn decide_raised_ahead(
+    version: &Version,
+    event: &Event,
+    before_tagged: bool,
+    changelog: Option<&Changelog<'_>>,
+    format: &TagFormat,
+) -> Result<Decision, Error> {
+    let opened = match event {
+        Event::Push { before: Some(before), tagged: Some(false), policy: Policy::Raised }
+        | Event::PullRequest { before: Some(before), tagged: Some(false), policy: Policy::Raised, .. } => {
+            before_tagged && before.pre.is_empty() && Some(version) == next_patch(before).as_ref()
+        }
+        _ => false,
+    };
+    if !opened {
+        return decide_with(version, event, changelog, format);
+    }
+    // Decided as if the version had stayed the same.
+    let mut event = event.clone();
+    let mut why = None;
+    match &mut event {
+        Event::Push { before, .. } => {
+            let out = before.replace(version.clone()).map_or_default(|b| format.name(&b));
+            why = Some(format!("{version} opens the next version: {out} is out"));
+        }
+        Event::PullRequest { before, .. } => *before = Some(version.clone()),
+        Event::Manual | Event::Tag { .. } => {}
+    }
+    let decided = decide_with(version, &event, changelog, format)?;
+    Ok(Decision { why: why.unwrap_or(decided.why), ..decided })
+}
+
+fn next_patch(version: &Version) -> Option<Version> {
+    Some(Version::new(version.major, version.minor, version.patch.checked_add(1)?))
+}
+
 /// Decides what `event` releases of one crate of a workspace, by the crate's own facts: its `version`, the tags in its
 /// `format`, and in `event` its version before. As [`decide_with`], and:
 ///
@@ -288,6 +332,33 @@ mod tests {
         let text = if has_entry { format!("## {version}\n- Something\n") } else { String::new() };
         let changelog = Changelog { name: "CHANGELOG.md", text: &text, package: None };
         decide(&v(version), event, Some(&changelog)).ok().map(|d| d.mode)
+    }
+
+    #[test]
+    fn a_raise_ahead_is_only_the_next_patch_of_a_version_that_is_out() {
+        let ahead = |version: &str, event: &Event, before_tagged| {
+            decide_raised_ahead(&v(version), event, before_tagged, None, &TagFormat::default()).map(|d| (d.mode, d.why)).unwrap()
+        };
+        assert_eq!(ahead("0.1.1", &push(Some("0.1.0"), false), true), (Mode::Skip, "0.1.1 opens the next version: v0.1.0 is out".into()));
+        let merge = pr(false, None, Some("0.1.0"), false);
+        assert_eq!(ahead("0.1.1", &merge, true).0, Mode::Skip);
+        assert_eq!(ahead("0.1.1", &pr(true, None, Some("0.1.0"), false), true).0, Mode::DryRun, "a release branch is still rehearsed");
+        // The version before isn't out, isn't a release, or isn't the one right before; or there is none.
+        for (version, before, before_tagged) in [
+            ("0.1.1", Some("0.1.0"), false),
+            ("0.1.2", Some("0.1.0"), true),
+            ("0.2.0", Some("0.1.1"), true),
+            ("0.1.0", Some("0.1.0-rc.1"), true),
+            ("0.1.1-rc.1", Some("0.1.0"), true),
+            ("0.1.1", None, true),
+        ] {
+            assert_eq!(ahead(version, &push(before, false), before_tagged).0, Mode::Release, "{before:?} to {version}");
+        }
+        // Everything else is as without it.
+        assert_eq!(ahead("0.1.1", &push(Some("0.1.1"), false), true).1, "the version is still 0.1.1, and there is no v0.1.1 tag here");
+        assert_eq!(ahead("0.1.1", &push(Some("0.1.0"), true), true).1, "v0.1.1 already exists");
+        let any = untagged(push(Some("0.1.0"), false), Some("0.1.0"));
+        assert_eq!(ahead("0.1.1", &any, true).0, Mode::Release, "a workflow that releases any version without a tag");
     }
 
     #[test]

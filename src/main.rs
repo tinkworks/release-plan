@@ -11,8 +11,8 @@ use clap::{Parser, Subcommand};
 use semver::Version;
 
 use release_plan::{
-    Changelog, CrateTagFormat, Event, Policy, TagFormat, advance, apicommit, attest, binstall, brew, bump, crates, decide_with, desktop,
-    fragments, gather, init, license, lock, manifest, members, notes, package, pick, preflight, publish, release, scope,
+    Changelog, CrateTagFormat, Event, Policy, TagFormat, advance, apicommit, attest, binstall, brew, bump, crates, decide_raised_ahead,
+    desktop, fragments, gather, init, license, lock, manifest, members, notes, package, pick, preflight, publish, release, scope,
 };
 
 #[derive(Parser)]
@@ -172,6 +172,8 @@ enum Cmd {
         #[command(flatten)]
         untagged: UntaggedArg,
         #[command(flatten)]
+        ahead: RaisedAheadArg,
+        #[command(flatten)]
         tag_format: TagFormatArg,
         #[command(flatten)]
         changelog: ChangelogArg,
@@ -195,6 +197,8 @@ enum Cmd {
         release_prefix: String,
         #[command(flatten)]
         untagged: UntaggedArg,
+        #[command(flatten)]
+        ahead: RaisedAheadArg,
         #[command(flatten)]
         tag_format: TagFormatArg,
         #[command(flatten)]
@@ -647,6 +651,14 @@ struct UntaggedArg {
 }
 
 #[derive(clap::Args)]
+struct RaisedAheadArg {
+    /// The version is raised right after a release, to open the next one's development: a raise from a version with a tag
+    /// to exactly its next patch isn't a release.
+    #[arg(long = "raised-ahead", conflicts_with_all = ["on", "per_crate"])]
+    raised_ahead: bool,
+}
+
+#[derive(clap::Args)]
 struct TagFormatArg {
     /// How release tags are named: `{version}` once, where the version goes, such as `{version}` or `v/{version}`.
     /// A command that reads the tags reads only those, and refuses when there are tags and none is named so.
@@ -787,11 +799,11 @@ fn release_crates(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
             let decided = crates::decide_manual(&workspace_packages(root)?, &tag_format.format, &per_crate.crate_format)?;
             print_crates(root, &decided, &ChangelogArg { path: None })
         }
-        Cmd::Push { before, untagged, tag_format, changelog, per_crate } => {
+        Cmd::Push { before, untagged, tag_format, changelog, per_crate, ahead: _ } => {
             let decided = decide_crates(root, &before, None, &tag_format.format, &per_crate.crate_format, untagged.on)?;
             print_crates(root, &decided, &changelog)
         }
-        Cmd::Pr { branch, base, build_paths, release_prefix, untagged, tag_format, changelog, per_crate } => {
+        Cmd::Pr { branch, base, build_paths, release_prefix, untagged, tag_format, changelog, per_crate, ahead: _ } => {
             let fork = fork_from(root, &base)?;
             let build_change = build_change(root, &base, &fork, &build_paths)?;
             let pull_request = crates::PullRequest { release: branch.starts_with(&release_prefix), build_change };
@@ -806,19 +818,22 @@ fn release_crates(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
 fn release_event(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
     let text = read(&root.join("Cargo.toml"))?;
     let version = manifest::version(&text).context("Cargo.toml")?;
+    let mut raised_ahead = false;
     let (event, changelog, format) = match command {
         Cmd::Check { manifests } => return check(root, &version, &text, &manifests),
         Cmd::Manual { tag_format, per_crate: _ } => (Event::Manual, ChangelogArg { path: None }, tag_format.format),
         Cmd::Tag { name, tag_format, changelog, per_crate: _ } => (Event::Tag { name }, changelog, tag_format.format),
-        Cmd::Push { before, untagged, tag_format, changelog, per_crate: _ } => {
+        Cmd::Push { before, untagged, ahead, tag_format, changelog, per_crate: _ } => {
             let format = tag_format.format;
+            raised_ahead = ahead.raised_ahead;
             ensure_all_tags(root)?;
             let policy = policy(root, &untagged, &format)?;
             let (before, tagged) = compare_with(root, &before, &version, &policy, &format)?;
             (Event::Push { before, tagged, policy }, changelog, format)
         }
-        Cmd::Pr { branch, base, build_paths, release_prefix, untagged, tag_format, changelog, per_crate: _ } => {
+        Cmd::Pr { branch, base, build_paths, release_prefix, untagged, ahead, tag_format, changelog, per_crate: _ } => {
             let format = tag_format.format;
+            raised_ahead = ahead.raised_ahead;
             let policy = policy(root, &untagged, &format)?;
             let fork = fork_from(root, &base)?;
             let (before, tagged) = compare_with(root, &fork, &version, &policy, &format)?;
@@ -849,14 +864,24 @@ fn release_event(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
             unreachable!("`run` decides these")
         }
     };
+    let before_tagged = match &event {
+        Event::Push { before: Some(before), .. } | Event::PullRequest { before: Some(before), .. }
+            if raised_ahead && *before != version =>
+        {
+            tag_exists(root, before, &format)?
+        }
+        _ => false,
+    };
     // Read whatever the event decides, so a file that can't be read is never hidden by a skip.
     let decision = match changelog.path {
         Some(path) => {
             let package = manifest::name(&text).context("Cargo.toml")?;
             let (name, text) = (path.display().to_string(), read(&root.join(&path))?);
-            decide_with(&version, &event, Some(&Changelog { name: &name, text: &text, package: package.as_deref() }), &format)?
+            let changelog = Changelog { name: &name, text: &text, package: package.as_deref() };
+            decide_raised_ahead(&version, &event, before_tagged, Some(&changelog), &format)?
         }
-        None => decide_with(&version, &event, None, &format)?,
+        // Without `--raised-ahead`, `before_tagged` is false and this is `decide_with`.
+        None => decide_raised_ahead(&version, &event, before_tagged, None, &format)?,
     };
     print!("{decision}");
     // Only the root's version was decided. Say which members have their own, on stderr, so that the exit code and what

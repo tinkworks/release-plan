@@ -86,7 +86,7 @@ pub mod release;
 pub mod scope;
 pub mod tag;
 
-pub use decide::{Changelog, Decision, Event, Mode, Policy, decide, decide_crate, decide_with};
+pub use decide::{Changelog, Decision, Event, Mode, Policy, decide, decide_crate, decide_raised_ahead, decide_with};
 pub use semver::Version;
 pub use tag::{CrateTagFormat, TagFormat};
 
