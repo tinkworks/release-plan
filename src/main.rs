@@ -850,9 +850,13 @@ fn fork_from(root: &Path, base: &str) -> anyhow::Result<String> {
     Ok(fork.trim().to_owned())
 }
 
+/// For a `git diff` between two commits: a submodule that moved is a change, whatever `.gitmodules` (which a pull request
+/// can write) or git's configuration says to ignore.
+const SUBMODULES: &str = "--ignore-submodules=none";
+
 /// The first file changed since `fork` that a build path covers. A build path that matches nothing is an error.
 fn build_change(root: &Path, base: &str, fork: &str, build_paths: &[String]) -> anyhow::Result<Option<String>> {
-    let changed = git(root, &["diff", "--name-only", "--no-renames", "-z", "--end-of-options", fork, "HEAD", "--"])?;
+    let changed = git(root, &["diff", SUBMODULES, "--name-only", "--no-renames", "-z", "--end-of-options", fork, "HEAD", "--"])?;
     let changed: Vec<&str> = changed.split_terminator('\0').collect();
     let build_change = changed.iter().find(|p| build_paths.iter().any(|b| covers(b, p))).map(|p| (*p).to_owned());
     // A typo would never match, and what it should rehearse would be skipped. One that changed is there.
@@ -2095,7 +2099,7 @@ fn check_attestation(root: &Path, args: &AttestCheckArgs) -> anyhow::Result<Exit
     }
     // A moved file is listed at its old path too.
     let range = format!("{base}...{head}");
-    let changed = git(root, &["diff", "--name-only", "--no-renames", "--no-relative", "-z", "--end-of-options", &range, "--"])?;
+    let changed = git(root, &["diff", SUBMODULES, "--name-only", "--no-renames", "--no-relative", "-z", "--end-of-options", &range, "--"])?;
     if let Some(why) = attest::ineligible(changed.split_terminator('\0'), &[&args.gate, &args.signers]) {
         return answer("ineligible", &why);
     }
@@ -2925,7 +2929,7 @@ fn only_versions(root: &Path, base: &str, head: &str, binary_json: Option<&str>)
         }
         None => None,
     };
-    let raw = git(root, &["diff", "--raw", "--no-renames", "--no-abbrev", "-z", "--end-of-options", base, head, "--"])?;
+    let raw = git(root, &["diff", SUBMODULES, "--raw", "--no-renames", "--no-abbrev", "-z", "--end-of-options", base, head, "--"])?;
     let fields: Vec<&str> = raw.split_terminator('\0').collect();
     let mut changes = Vec::new();
     // A file read that isn't UTF-8 is never only a version: compared as text, it would be compared lossily.
