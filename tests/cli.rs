@@ -3148,6 +3148,56 @@ fn per_crate_decides_for_every_crate_in_one_output() {
 }
 
 #[test]
+fn per_crate_takes_a_tag_and_a_run_by_hand() {
+    let root = crates_repo("per_crate_tag");
+    let crates = |args: &[&str]| per_crate(&root, args);
+    let want = |modes: [&str; 4]| {
+        let tags = ["a-v1.1.0", "b-v1.0.0", "v2.0.0", "p-v0.2.0"];
+        let line = |(i, name): (usize, &str)| format!("{name} {} {}", modes[i], tags[i]);
+        (Some(0), String::new(), ["a", "b", "f", "p"].into_iter().enumerate().map(line).collect::<Vec<_>>())
+    };
+    assert_eq!(crates(&["tag", "a-v1.1.0", "--per-crate"]), want(["release", "skip", "skip", "skip"]));
+    assert_eq!(crates(&["tag", "v2.0.0", "--per-crate"]), want(["skip", "skip", "release", "skip"]));
+    assert_eq!(crates(&["manual", "--per-crate"]), want(["dry-run", "dry-run", "dry-run", "skip"]));
+    let (_, out) = release_plan(&root, &["tag", "a/1.1.0", "--per-crate", "--crate-tag-format", "{name}/{version}"]);
+    assert!(out.starts_with("mode=release\nwhy=release 1 of 4 crates: a 1.1.0\ncrates=[{\"before\":null,"), "{out}");
+}
+
+#[test]
+fn per_crate_untagged_releases_what_an_earlier_push_left() {
+    let root = crates_repo("per_crate_untagged");
+    write(&root, "README.md", "later\n");
+    commit(&root);
+    let left = |mode: &str| [&format!("a {mode} a-v1.1.0"), "b skip b-v1.0.0", "f skip v2.0.0", "p skip p-v0.2.0"].map(str::to_owned);
+    assert_eq!(per_crate(&root, &PER_CRATE).2, left("skip"));
+    let push = [PER_CRATE.as_slice(), &["--untagged"]].concat();
+    assert_eq!(per_crate(&root, &push).2, left("release"));
+    let pr = ["pr", "--branch", "x", "--base", "HEAD^", "--per-crate", "--untagged"];
+    assert_eq!(per_crate(&root, &pr).2, left("dry-run"));
+    git(&root, &["tag", "a-v1.1.0"]);
+    assert_eq!(per_crate(&root, &push).2, left("skip"));
+}
+
+#[test]
+fn per_crate_reads_the_changelog_of_each_crate_it_releases() {
+    let root = crates_repo("per_crate_changelog");
+    let with = |args: &[&str]| per_crate(&root, &[args, &["--per-crate", "--changelog", "CHANGELOG.md"]].concat());
+    let push = ["push", "--before", "HEAD^"];
+    write(&root, "crates/a/CHANGELOG.md", "## 1.0.0\n- First\n");
+    for args in [push.as_slice(), &["pr", "--branch", "x", "--base", "HEAD^"], &["tag", "a-v1.1.0"]] {
+        let (code, stderr, _) = with(args);
+        assert_eq!(code, Some(2), "{args:?}");
+        assert!(stderr.contains("a (crates/a/Cargo.toml): crates/a/CHANGELOG.md has no entry for 1.1.0"), "{stderr}");
+    }
+    write(&root, "crates/a/CHANGELOG.md", "## a 1.1.0\n- New\n");
+    assert_eq!(with(&push).2[0], "a release a-v1.1.0", "the others need no changelog");
+    // The crate that follows the root has its entry in the root's.
+    assert!(with(&["tag", "v2.0.0"]).1.contains("CHANGELOG.md"));
+    write(&root, "CHANGELOG.md", "## 2.0.0\n- New\n");
+    assert_eq!(with(&["tag", "v2.0.0"]).2[2], "f release v2.0.0");
+}
+
+#[test]
 fn per_crate_needs_no_version_in_the_root_and_works_below_the_top() {
     let top = crates_repo("per_crate_below");
     std::fs::create_dir(top.join("sub")).expect("mkdir");
@@ -3317,8 +3367,10 @@ fn per_crate_refuses_what_it_could_miss() {
         assert!(stderr.contains(why), "{why}: {stderr}");
     };
     let root = crates_repo("per_crate_refused");
-    refused(&root, &["push", "--before", "HEAD^", "--per-crate", "--untagged"], "--untagged");
-    refused(&root, &["push", "--before", "HEAD^", "--per-crate", "--changelog", "x"], "--changelog");
+    refused(&root, &["push", "--before", "HEAD^", "--per-crate", "--changelog", "x"], "crates/a/x");
+    refused(&root, &["push", "--before", "HEAD^", "--per-crate", "--changelog", "../x"], "isn't a path inside each crate's directory");
+    refused(&root, &["tag", "v1.1.0", "--per-crate"], "tag v1.1.0 doesn't match the version, 2.0.0");
+    refused(&root, &["tag", "nightly", "--per-crate"], "tag `nightly` is no crate's");
     refused(&root, &["push", "--before", "HEAD^", "--crate-tag-format", "{name}/{version}"], "--per-crate");
     refused(&root, &["push", "--before", "HEAD^", "--per-crate", "--crate-tag-format", "v{version}"], "has no `{name}`");
     refused(
@@ -3328,7 +3380,9 @@ fn per_crate_refuses_what_it_could_miss() {
     );
     refused(&root, &["push", "--before", "nowhere", "--per-crate"], "no commit `nowhere` here");
     git(&root, &["config", "core.sparseCheckout", "true"]);
-    refused(&root, &PER_CRATE, "a sparse checkout may lack crates");
+    for args in [PER_CRATE.as_slice(), &["tag", "a-v1.1.0", "--per-crate"], &["manual", "--per-crate"]] {
+        refused(&root, args, "a sparse checkout may lack crates");
+    }
     git(&root, &["config", "core.sparseCheckout", "false"]);
     assert_eq!(per_crate(&root, &PER_CRATE).0, Some(0));
 

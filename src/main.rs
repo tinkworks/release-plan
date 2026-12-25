@@ -161,6 +161,8 @@ enum Cmd {
         tag_format: TagFormatArg,
         #[command(flatten)]
         changelog: ChangelogArg,
+        #[command(flatten)]
+        per_crate: PerCrateArgs,
     },
     /// Commits were pushed to the main branch: release if they raised the version, or with `--untagged` if it has no tag.
     Push {
@@ -204,6 +206,8 @@ enum Cmd {
     Manual {
         #[command(flatten)]
         tag_format: TagFormatArg,
+        #[command(flatten)]
+        per_crate: PerCrateArgs,
     },
     /// Check that the versions the workspace pins its own crates to, and those of these other manifests, are its own.
     Check { manifests: Vec<PathBuf> },
@@ -438,6 +442,18 @@ enum Cmd {
     },
 }
 
+impl Cmd {
+    /// Whether it decides for every crate.
+    fn per_crate(&self) -> bool {
+        match self {
+            Cmd::Tag { per_crate, .. } | Cmd::Push { per_crate, .. } | Cmd::Pr { per_crate, .. } | Cmd::Manual { per_crate, .. } => {
+                per_crate.per_crate
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum InitCmd {
     /// Create the `release` and `crates-io` environments, deployable only from `main` and tags in `--tag-format`
@@ -582,7 +598,7 @@ struct TagFormatArg {
 struct PerCrateArgs {
     /// Decide for every crate of the workspace by its own version and tags, and print `mode=` and `why=` for them
     /// together, `crates=` (a JSON list) and `matrix=` (those to release or rehearse) instead of one version.
-    #[arg(long = "per-crate", conflicts_with_all = ["on", "path"])]
+    #[arg(long = "per-crate")]
     per_crate: bool,
     /// How the tags of the crates with a version of their own are named: `{name}` once, then `{version}` once. The
     /// crates that take the workspace's version have the root's tag, in `--tag-format`.
@@ -592,7 +608,8 @@ struct PerCrateArgs {
 
 #[derive(clap::Args)]
 struct ChangelogArg {
-    /// Refuse a release, or a pull request that would release, whose changelog has no entry for the version.
+    /// Refuse a release, or a pull request that would release, whose changelog has no entry for the version. With
+    /// `--per-crate`, the path is from the directory of each crate with a version of its own.
     #[arg(long = "changelog", value_name = "PATH")]
     path: Option<PathBuf>,
 }
@@ -693,16 +710,34 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Cmd::Package(args) => run_package(root, &args),
         Cmd::Smoke(args) => run_smoke(root, &args),
-        Cmd::Push { before, tag_format, per_crate, .. } if per_crate.per_crate => {
-            decide_crates(root, &before, None, &tag_format.format, &per_crate.crate_format)
+        command if command.per_crate() => release_crates(root, command),
+        command => release_event(root, command),
+    }
+}
+
+/// `tag`, `push`, `pr` and `manual` with `--per-crate`.
+fn release_crates(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
+    match command {
+        Cmd::Tag { name, tag_format, changelog, per_crate } => {
+            let decided = crates::decide_tag(&workspace_packages(root)?, &name, &tag_format.format, &per_crate.crate_format)?;
+            print_crates(root, &decided, &changelog)
         }
-        Cmd::Pr { branch, base, build_paths, release_prefix, tag_format, per_crate, .. } if per_crate.per_crate => {
+        Cmd::Manual { tag_format, per_crate } => {
+            let decided = crates::decide_manual(&workspace_packages(root)?, &tag_format.format, &per_crate.crate_format)?;
+            print_crates(root, &decided, &ChangelogArg { path: None })
+        }
+        Cmd::Push { before, untagged, tag_format, changelog, per_crate } => {
+            let decided = decide_crates(root, &before, None, &tag_format.format, &per_crate.crate_format, untagged.on)?;
+            print_crates(root, &decided, &changelog)
+        }
+        Cmd::Pr { branch, base, build_paths, release_prefix, untagged, tag_format, changelog, per_crate } => {
             let fork = fork_from(root, &base)?;
             let build_change = build_change(root, &base, &fork, &build_paths)?;
             let pull_request = crates::PullRequest { release: branch.starts_with(&release_prefix), build_change };
-            decide_crates(root, &fork, Some(&pull_request), &tag_format.format, &per_crate.crate_format)
+            let decided = decide_crates(root, &fork, Some(&pull_request), &tag_format.format, &per_crate.crate_format, untagged.on)?;
+            print_crates(root, &decided, &changelog)
         }
-        command => release_event(root, command),
+        _ => unreachable!("only these have `--per-crate`"),
     }
 }
 
@@ -712,8 +747,8 @@ fn release_event(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
     let version = manifest::version(&text).context("Cargo.toml")?;
     let (event, changelog, format) = match command {
         Cmd::Check { manifests } => return check(root, &version, &text, &manifests),
-        Cmd::Manual { tag_format } => (Event::Manual, ChangelogArg { path: None }, tag_format.format),
-        Cmd::Tag { name, tag_format, changelog } => (Event::Tag { name }, changelog, tag_format.format),
+        Cmd::Manual { tag_format, per_crate: _ } => (Event::Manual, ChangelogArg { path: None }, tag_format.format),
+        Cmd::Tag { name, tag_format, changelog, per_crate: _ } => (Event::Tag { name }, changelog, tag_format.format),
         Cmd::Push { before, untagged, tag_format, changelog, per_crate: _ } => {
             let format = tag_format.format;
             ensure_all_tags(root)?;
@@ -803,15 +838,8 @@ fn build_change(root: &Path, base: &str, fork: &str, build_paths: &[String]) -> 
     Ok(build_change)
 }
 
-/// `push --per-crate` and `pr --per-crate`: every crate's decision, against the commit `before`.
-fn decide_crates(
-    root: &Path,
-    before: &str,
-    pull_request: Option<&crates::PullRequest>,
-    root_format: &TagFormat,
-    crate_format: &CrateTagFormat,
-) -> anyhow::Result<ExitCode> {
-    ensure_all_tags(root)?;
+/// Every crate of the workspace, for `--per-crate`.
+fn workspace_packages(root: &Path) -> anyhow::Result<Vec<members::Package>> {
     // A crate that isn't in the checkout would be missing from the answer, and nothing would say so.
     ensure!(
         git(root, &["config", "--type=bool", "--get", "core.sparseCheckout"]).unwrap_or_default().trim() != "true",
@@ -820,7 +848,30 @@ fn decide_crates(
     let text = read(&root.join("Cargo.toml"))?;
     let mut listed = 0;
     let dirs = |dir: &str| directories(&root.join(dir), &mut listed);
-    let packages = members::packages(&text, |path| read_if_there(&root.join(path)), dirs)?;
+    members::packages(&text, |path| read_if_there(&root.join(path)), dirs)
+}
+
+/// Prints every crate's decision, once the changelogs cover those that need it.
+fn print_crates(root: &Path, decided: &[crates::CrateDecision], changelog: &ChangelogArg) -> anyhow::Result<ExitCode> {
+    if let Some(path) = &changelog.path {
+        let path = path.to_str().context("--changelog isn't UTF-8")?;
+        crates::check_changelogs(decided, path, |path| read(&root.join(path)))?;
+    }
+    print!("{}", crates::output(decided));
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `push --per-crate` and `pr --per-crate`: every crate's decision, against the commit `before`.
+fn decide_crates(
+    root: &Path,
+    before: &str,
+    pull_request: Option<&crates::PullRequest>,
+    root_format: &TagFormat,
+    crate_format: &CrateTagFormat,
+    untagged: bool,
+) -> anyhow::Result<Vec<crates::CrateDecision>> {
+    ensure_all_tags(root)?;
+    let packages = workspace_packages(root)?;
     let manifests: Vec<String> = std::iter::once("Cargo.toml".to_owned())
         .chain(packages.iter().filter(|p| p.publish && p.path != ".").map(members::Package::manifest))
         .collect();
@@ -840,9 +891,7 @@ fn decide_crates(
     let mut listed = 0;
     let dirs = |dir: &str| if root.join(dir).is_dir() { directories(&root.join(dir), &mut listed) } else { Ok(Vec::new()) };
     let previous = crates::previous(&packages, &touched, earlier, |path| read_if_there(&root.join(path)), dirs)?;
-    let decided = crates::decide_all(&packages, &previous, &local_tags(root)?, root_format, crate_format, pull_request)?;
-    print!("{}", crates::output(&decided));
-    Ok(ExitCode::SUCCESS)
+    Ok(crates::decide_all(&packages, &previous, &local_tags(root)?, root_format, crate_format, pull_request, untagged)?)
 }
 
 /// Every one of `manifests` has to be a file in HEAD under that very path. Git names a change by the path it has there,
