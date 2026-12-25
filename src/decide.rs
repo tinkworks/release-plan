@@ -97,6 +97,8 @@ pub struct Decision {
     pub version: Version,
     /// Its tag, in the tag format decided with.
     pub tag: String,
+    /// Whether the version needs a changelog entry: it is released, now or once merged, or is on a release branch.
+    pub needs_entry: bool,
 }
 
 /// Said of a version that stays the same.
@@ -196,13 +198,18 @@ pub fn decide_with(version: &Version, event: &Event, changelog: Option<&Changelo
     if let Some(c) = changelog
         && releases
     {
-        match changelog::coverage(c.text, version, c.package) {
-            changelog::Coverage::Entry => {}
-            changelog::Coverage::Empty => return Err(Error(format!("{} has a section for {version}, but it is empty", c.name))),
-            changelog::Coverage::Missing => return Err(Error(format!("{} has no entry for {version}", c.name))),
-        }
+        ensure_covered(version, c)?;
     }
-    Ok(Decision { mode, why, version: version.clone(), tag: format.name(version) })
+    Ok(Decision { mode, why, version: version.clone(), tag: format.name(version), needs_entry: releases })
+}
+
+/// Refuses a changelog without an entry for `version`.
+pub(crate) fn ensure_covered(version: &Version, c: &Changelog<'_>) -> Result<(), Error> {
+    match changelog::coverage(c.text, version, c.package) {
+        changelog::Coverage::Entry => Ok(()),
+        changelog::Coverage::Empty => Err(Error(format!("{} has a section for {version}, but it is empty", c.name))),
+        changelog::Coverage::Missing => Err(Error(format!("{} has no entry for {version}", c.name))),
+    }
 }
 
 /// Decides what `event` releases of one crate of a workspace, by the crate's own facts: its `version`, the tags in its
@@ -218,7 +225,7 @@ pub fn decide_with(version: &Version, event: &Event, changelog: Option<&Changelo
 pub fn decide_crate(version: &Version, publish: bool, event: &Event, format: &TagFormat) -> Result<Decision, Error> {
     if !publish {
         let why = "it can't be published (`publish = false` or no version), so it is never released".into();
-        return Ok(Decision { mode: Mode::Skip, why, version: version.clone(), tag: format.name(version) });
+        return Ok(Decision { mode: Mode::Skip, why, version: version.clone(), tag: format.name(version), needs_entry: false });
     }
     let mut event = event.clone();
     if let Event::PullRequest { release, before, .. } = &mut event {

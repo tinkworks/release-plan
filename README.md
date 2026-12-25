@@ -73,8 +73,9 @@ maintains an old version. Pass it only where:
 
 ### A decision for every crate
 
-`push` and `pr` take `--per-crate`, for a workspace whose crates are released each at a version of its own. It judges
-every crate by its own version and tags, and prints four lines instead of the five about the root's version:
+`tag`, `push`, `pr` and `manual` take `--per-crate`, for a workspace whose crates are released each at a version of its
+own. It judges every crate by its own version and tags, and prints four lines instead of the five about the root's
+version:
 
 ```console
 $ release-plan push --before "$BEFORE" --per-crate
@@ -86,9 +87,10 @@ matrix={"include":[{"before":"1.0.0","mode":"release","name":"core",…}]}
 
 - `mode` is `release` when any crate is, else `dry-run` when any is, else `skip`. `why` counts and names them.
 - `crates` is a JSON list with every crate, in the order of their paths. `before` is `null` for a crate that had no
-  version or can't be published.
+  version or can't be published, and for all of them with `tag` and `manual`, which compare nothing.
 - `matrix` has the same entries for the crates that aren't skipped. GitHub refuses an empty matrix, so ask for `mode`.
-  It also refuses one with more than 256 jobs, which a changed `--build-path` reaches in a workspace with more crates.
+  It also refuses one with more than 256 jobs, which a changed `--build-path` or `manual` reaches in a workspace with
+  more crates.
 
 Crates that follow the root (below) share one tag, so make each tag once, in a job of its own, not once a crate:
 
@@ -131,6 +133,22 @@ The rules of the table above hold for each crate, and these:
   is an error when it names the same version, or when the crate has no tag in the format.
 - On a release branch, only crates whose version changed are rehearsed for the branch's name. A changed `--build-path`
   rehearses every crate that can be published.
+- A pushed tag releases the crate whose tag it is, or for the root's tag every crate that follows the root, and skips the
+  others. A tag that is no crate's, or that isn't the crate's version, is an error. The other tags aren't read, so the
+  root's tag also releases a crate that is out at that version under a tag of its own.
+- `manual` rehearses every crate that can be published.
+- `--untagged` releases every crate whose version has no tag, also one that was never meant to go out: give that
+  `publish = false`. A version without a tag below the highest one among the crate's own tags is an error, also for a
+  crate that follows the root now. A crate that starts to
+  follow the root goes out with the root's version as long as that has no tag, unless the crate has a tag of its own for
+  that version: then it is out already, and is skipped. The other way round the tags can't tell: before a crate that
+  followed the root gets a version of its own, tag the version it is out at in the crate format, or it is released again.
+- `--changelog` is a path from the directory of each crate with a version of its own, `crates/core/CHANGELOG.md` for
+  `--changelog CHANGELOG.md`. The crates that follow the root share one release, so their entry is in the root's. A path
+  that leads out of the crate's directory is an error: one file for all can't say whose version a heading is. Only the
+  changelogs of the crates that need an entry are read, so one that is missing elsewhere is no error yet. A root package
+  with a version of its own shares the root's changelog with the crates that follow the workspace's version: when both go
+  out at the same version, one entry stands for both.
 
 The version before is what the crate's own manifest came to at `--before`, or at the merge base: the version written in
 it, or the one of the workspace it was in. Only manifests that the change touched are read from there, as the others
@@ -141,9 +159,8 @@ has the root's version before as its `before`: it goes out with the root's next 
 Whatever can't be known is an error (exit 2), and nothing is printed for the other crates either: a member that can't
 be found or read, a crate's manifest at `--before` that can't be read, a version that went down, a publishable member's manifest
 that isn't a file in `HEAD` (behind a symbolic link, in a submodule, not committed), a shallow clone or a sparse
-checkout. The members are found in the checkout as above, which reads each one's manifest.
-
-`--untagged` and `--changelog` can't be combined with `--per-crate` yet, and `tag` and `manual` don't take it.
+checkout. `tag` and `manual` compare nothing, so they need neither the tags nor every commit. The members are found in
+the checkout as above, which reads each one's manifest.
 
 ### Tag names
 
@@ -188,7 +205,7 @@ with something under it before the next release's heading or a heading with fewe
 come first (`## mdBook 0.5.4`). Blank lines, other headings, link definitions, HTML comments and `---` aren't
 something. A heading for the version with nothing under it, such as `## 1.1.0` right above `## 1.0.0`, is refused as an
 empty section, not a missing one. A `skip`, or a `dry-run` only because of a `--build-path`, needs none, but the file
-must still be readable.
+must still be readable. With `--per-crate` [each crate has its own](#a-decision-for-every-crate).
 It isn't part of `check`, which runs on every pull request, including before a version's first release.
 
 `check` compares the exact versions the workspace pins its own crates to (`[workspace.dependencies]` with a `path` and a

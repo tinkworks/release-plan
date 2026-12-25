@@ -87,7 +87,8 @@ not named: each was raised in another commit, which a push of its own would have
 
 - **fd, bat and rustls:** yes, with `--root` and `--tag-format` for rustls.
 - **gitoxide:** yes, with `--per-crate`: it releases dozens of crates together. Without it, one crate at a time.
-  Changelogs can't be checked per crate yet ([#119](https://github.com/tinkworks/release-plan/issues/119)).
+  `--changelog` with `--per-crate` came after these runs and wasn't tried on it
+  ([#119](https://github.com/tinkworks/release-plan/issues/119)).
 - **nushell:** `tag` and `pr` fit. `push` doesn't while the version is raised ahead of a release
   ([#129](https://github.com/tinkworks/release-plan/issues/129)).
 

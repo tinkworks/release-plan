@@ -1,15 +1,18 @@
 //! The decision for every crate of a workspace, each by its own version and tags. No git, no files.
 //!
-//! [`members::packages`] finds the crates, [`previous`] what version each had before, and [`decide_all`] decides. A
-//! crate that takes the workspace's version follows the root: it is released with the root's version, under its tag.
+//! [`members::packages`] finds the crates, [`previous`] what version each had before, and [`decide_all`] decides for a
+//! push or a pull request, [`decide_tag`] for a pushed tag and [`decide_manual`] for a run started by hand.
+//! [`check_changelogs`] then asks for the entries. A crate that takes the workspace's version follows the root: it is
+//! released with the root's version, under its tag.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path};
 use std::rc::Rc;
 
 use semver::Version;
 use toml::{Table, Value};
 
-use crate::decide::{Decision, Event, Policy, decide_crate};
+use crate::decide::{Changelog, Decision, Event, Policy, decide_crate, ensure_covered};
 use crate::members::{self, Package, Written};
 use crate::{CrateTagFormat, Error, TagFormat, manifest};
 
@@ -271,14 +274,16 @@ pub struct PullRequest {
 pub struct CrateDecision {
     /// The crate.
     pub package: Package,
-    /// The version it had before, if it had one and can be published.
+    /// The version it had before, if it had one and can be published. `None` too where nothing was compared: for a tag
+    /// and a run started by hand.
     pub before: Option<Version>,
     /// What to do, why, and its tag.
     pub decision: Decision,
 }
 
 /// Decides for each of `packages`, whose versions were `previous`, in the same order: what a push to the main branch
-/// releases, or with `pull_request` what to rehearse of one. Only a version that the change raised is released.
+/// releases, or with `pull_request` what to rehearse of one. Only a version that the change raised is released, or with
+/// `untagged` any without a tag.
 ///
 /// `tags` are every tag's names. The crates that follow the root have tags in `root_format`, the others in
 /// `crate_format`.
@@ -287,7 +292,12 @@ pub struct CrateDecision {
 ///
 /// When there is no crate, or as [`decide_crate`], [`TagFormat::tagged`] and [`CrateTagFormat::tagged`] for any one of
 /// them: then nothing is decided for the others either. Also when a crate takes the root's version at another version
-/// than it had, and the root's stayed the same: that release is made already or was given up, without this crate.
+/// than it had, and the root's stayed the same: that release is made already or was given up, without this crate. With
+/// `untagged` that is an error only when the root's version has its tag: otherwise the root's release is still to come.
+///
+/// With `untagged`, a crate that follows the root and has a tag of its own for the version, from before it followed, is
+/// out already. It isn't released again with the root, and its decision names that tag. One that would be released below
+/// the highest version among its own tags is an error.
 pub fn decide_all(
     packages: &[Package],
     previous: &Previous,
@@ -295,38 +305,34 @@ pub fn decide_all(
     root_format: &TagFormat,
     crate_format: &CrateTagFormat,
     pull_request: Option<&PullRequest>,
+    untagged: bool,
 ) -> Result<Vec<CrateDecision>, Error> {
-    if packages.is_empty() {
-        return Err(Error("the workspace has no crate".into()));
-    }
+    let formats = formats(packages, root_format, crate_format)?;
     let Previous { root, crates: before } = previous;
     if packages.len() != before.len() {
         return Err(Error(format!("{} crates, but {} versions before", packages.len(), before.len())));
     }
     let names: BTreeSet<&str> = tags.iter().map(String::as_str).collect();
-    let own = packages.iter().filter(|p| p.own_version).map(|p| crate_format.of(&p.name)).collect::<Result<Vec<_>, _>>()?;
-    let follows = packages.iter().any(|p| p.publish && !p.own_version);
-    if follows && own.contains(root_format) {
-        return Err(Error(format!("the tag format `{root_format}` is also one of a crate with its own version")));
-    }
-    let mut root_tagged = None;
+    let own: Vec<&TagFormat> = packages.iter().zip(&formats).filter(|(p, _)| p.own_version).map(|(_, f)| f).collect();
+    // The crates' own tags say nothing about the root's format.
+    let roots_tags = || names.iter().copied().filter(|tag| !own.iter().any(|f| f.version(tag).is_some())).collect::<Vec<_>>();
+    let highest = |format: &TagFormat, tags: &mut dyn Iterator<Item = &str>| tags.filter_map(|tag| format.version(tag)).max();
+    let (mut root_tagged, mut root_newest) = (None, None);
     let mut decided = Vec::with_capacity(packages.len());
-    for (package, before) in packages.iter().zip(before) {
+    for ((package, before), format) in packages.iter().zip(before).zip(&formats) {
         let Package { name, version, .. } = package;
-        let at = |e: Error| Error(format!("{name} ({}): {e}", package.manifest().escape_debug()));
-        if let Some(before) = before
-            && !package.own_version
-            && package.publish
-            && before != version
-            && root.as_ref() == Some(version)
-        {
-            let why = format!("it went from {before} to the root's version, {version}, which stayed the same: raise the root's too");
-            return Err(at(Error(why)));
+        let at = |e: Error| at(package, &e);
+        // The crate's own tag for this version, from before it followed the root: it is out, whatever the root's tags say.
+        let mut alone = None;
+        if untagged && package.publish && !package.own_version {
+            alone = Some(crate_format.of(name).map_err(at)?).filter(|own| names.contains(own.name(version).as_str()));
         }
-        let format = if package.own_version { crate_format.of(name).map_err(at)? } else { root_format.clone() };
+        let format = alone.as_ref().unwrap_or(format);
         let tagged = if !package.publish {
             None
-        } else if before.as_ref() == Some(version) {
+        } else if alone.is_some() {
+            Some(true)
+        } else if !untagged && before.as_ref() == Some(version) {
             // Nothing is released, so the tag only adds to the reason.
             Some(names.contains(format.name(version).as_str()))
         } else if package.own_version {
@@ -334,22 +340,160 @@ pub fn decide_all(
         } else if let Some(known) = root_tagged {
             Some(known)
         } else {
-            // The crates' own tags say nothing about the root's format.
-            let others: Vec<&str> = names.iter().copied().filter(|tag| !own.iter().any(|f| f.version(tag).is_some())).collect();
-            root_tagged = Some(root_format.tagged(version, others).map_err(at)?);
+            root_tagged = Some(root_format.tagged(version, roots_tags()).map_err(at)?);
             root_tagged
         };
-        let (before_, policy) = (before.clone(), Policy::Raised);
+        if let Some(before) = before
+            && !package.own_version
+            && package.publish
+            && before != version
+            && root.as_ref() == Some(version)
+            && !(untagged && tagged == Some(false))
+            && alone.is_none()
+        {
+            let why = format!("it went from {before} to the root's version, {version}, which stayed the same: raise the root's too");
+            return Err(at(Error(why)));
+        }
+        // The root's newest tag says nothing about what the crate released before it followed the root.
+        if untagged && package.publish && !package.own_version && tagged == Some(false) {
+            let own = crate_format.of(name).map_err(at)?;
+            if let Some(newest) = highest(&own, &mut names.iter().copied()).filter(|newest| newest > version) {
+                return Err(at(Error(format!("{version} has no tag, but {} is already out", own.name(&newest)))));
+            }
+        }
+        let policy = if !untagged || !package.publish {
+            Policy::Raised
+        } else if package.own_version || alone.is_some() {
+            Policy::Untagged { newest: highest(format, &mut names.iter().copied()) }
+        } else {
+            let newest = root_newest.get_or_insert_with(|| highest(format, &mut roots_tags().into_iter()));
+            Policy::Untagged { newest: newest.clone() }
+        };
+        let before_ = before.clone();
         let event = match pull_request {
             None => Event::Push { before: before_, tagged, policy },
             Some(PullRequest { release, build_change }) => {
                 Event::PullRequest { release: *release, build_change: build_change.clone(), before: before_, tagged, policy }
             }
         };
-        let decision = decide_crate(version, package.publish, &event, &format).map_err(at)?;
+        let decision = decide_crate(version, package.publish, &event, format).map_err(at)?;
         decided.push(CrateDecision { package: package.clone(), before: before.clone(), decision });
     }
     Ok(decided)
+}
+
+/// The tag format of each of `packages`, in the same order.
+fn formats(packages: &[Package], root_format: &TagFormat, crate_format: &CrateTagFormat) -> Result<Vec<TagFormat>, Error> {
+    if packages.is_empty() {
+        return Err(Error("the workspace has no crate".into()));
+    }
+    let of = |p: &Package| if p.own_version { crate_format.of(&p.name).map_err(|e| at(p, &e)) } else { Ok(root_format.clone()) };
+    let formats = packages.iter().map(of).collect::<Result<Vec<_>, _>>()?;
+    let follows = packages.iter().any(|p| p.publish && !p.own_version);
+    if follows && packages.iter().zip(&formats).any(|(p, format)| p.own_version && format == root_format) {
+        return Err(Error(format!("the tag format `{root_format}` is also one of a crate with its own version")));
+    }
+    Ok(formats)
+}
+
+/// An error about one crate.
+fn at(package: &Package, e: &Error) -> Error {
+    Error(format!("{} ({}): {e}", package.name, package.manifest().escape_debug()))
+}
+
+/// Decides for each of `packages`, in the same order, when the tag `name` was pushed. It releases the crate whose tag it
+/// is, or for one in `root_format` every crate that follows the root, and skips the others. One that can't be published
+/// is skipped even when the tag is its own.
+///
+/// # Errors
+///
+/// When there is no crate, the tag is no crate's or could be more than one's, or it doesn't name the version of the
+/// crate it is for.
+pub fn decide_tag(
+    packages: &[Package],
+    name: &str,
+    root_format: &TagFormat,
+    crate_format: &CrateTagFormat,
+) -> Result<Vec<CrateDecision>, Error> {
+    let formats = formats(packages, root_format, crate_format)?;
+    let mut named = formats.iter().filter(|format| format.version(name).is_some());
+    let Some(format) = named.next() else {
+        let why = format!("is no crate's: one with its own version has `{crate_format}`, one that follows the root `{root_format}`");
+        return Err(Error(format!("tag `{name}` {why}")));
+    };
+    if let Some(other) = named.find(|other| *other != format) {
+        return Err(Error(format!("tag `{name}` could be `{format}` or `{other}`")));
+    }
+    let event = Event::Tag { name: name.to_owned() };
+    decide_each(packages, &formats, |package, own| {
+        let mut decision = decide_crate(&package.version, package.publish && own == format, &event, own)?;
+        if package.publish && own != format {
+            decision.why = format!("tag {name} isn't this crate's");
+        }
+        Ok(decision)
+    })
+}
+
+/// Decides for each of `packages`, in the same order, when somebody started the workflow by hand: every one that can be
+/// published is rehearsed.
+///
+/// # Errors
+///
+/// When there is no crate, or a tag format doesn't fit one.
+pub fn decide_manual(packages: &[Package], root_format: &TagFormat, crate_format: &CrateTagFormat) -> Result<Vec<CrateDecision>, Error> {
+    let formats = formats(packages, root_format, crate_format)?;
+    decide_each(packages, &formats, |package, format| decide_crate(&package.version, package.publish, &Event::Manual, format))
+}
+
+/// The decision of each crate, where nothing before is compared.
+fn decide_each(
+    packages: &[Package],
+    formats: &[TagFormat],
+    decide: impl Fn(&Package, &TagFormat) -> Result<Decision, Error>,
+) -> Result<Vec<CrateDecision>, Error> {
+    let one = |(package, format): (&Package, &TagFormat)| {
+        let decision = decide(package, format).map_err(|e| at(package, &e))?;
+        Ok(CrateDecision { package: package.clone(), before: None, decision })
+    };
+    packages.iter().zip(formats).map(one).collect()
+}
+
+/// Refuses the decisions when a crate that needs a changelog entry for its version ([`Decision::needs_entry`]) has none.
+///
+/// `file` is the changelog's path from the directory of a crate with its own version, whose name may come before the
+/// version in a heading. The crates that follow the root share one release, so theirs is the root's, from the workspace
+/// root, with the root package's name if that follows too. `read` gives the text at a path from the workspace root. It
+/// is asked only for the changelogs that need an entry, so the work doesn't grow with the workspace.
+///
+/// A root package with its own version reads the same file as the crates that follow the workspace's. When both are to be
+/// released at the same version, one entry without a name stands for both.
+///
+/// # Errors
+///
+/// When an entry is missing or empty, `file` leads out of the crate's directory, where one changelog could stand for
+/// several crates, or what `read` returns.
+pub fn check_changelogs<E: From<Error>>(
+    decided: &[CrateDecision],
+    file: &str,
+    mut read: impl FnMut(&str) -> Result<String, E>,
+) -> Result<(), E> {
+    let inside = |part| matches!(part, Component::Normal(_) | Component::CurDir);
+    if file.is_empty() || !Path::new(file).components().all(inside) {
+        let why = "isn't a path inside each crate's directory";
+        return Err(Error(format!("the changelog `{}` {why}", file.escape_debug())).into());
+    }
+    let root = decided.iter().map(|c| &c.package).find(|p| p.path == "." && !p.own_version).map(|p| p.name.as_str());
+    let mut root_covered = false;
+    for CrateDecision { package, decision, .. } in decided.iter().filter(|c| c.decision.needs_entry) {
+        if !package.own_version && std::mem::replace(&mut root_covered, true) {
+            continue;
+        }
+        let path = if package.own_version && package.path != "." { format!("{}/{file}", package.path) } else { file.to_owned() };
+        let text = read(&path)?;
+        let name = if package.own_version { Some(package.name.as_str()) } else { root };
+        ensure_covered(&decision.version, &Changelog { name: &path, text: &text, package: name }).map_err(|e| at(package, &e))?;
+    }
+    Ok(())
 }
 
 /// The decisions as four `key=value` lines, ready for `$GITHUB_OUTPUT`:
@@ -611,7 +755,7 @@ mod tests {
         let root = crates.iter().find(|(p, _)| !p.own_version).and_then(|(_, b)| b.map(v));
         let before = Previous { root, crates: crates.iter().map(|(_, b)| b.map(v)).collect() };
         let tags: Vec<_> = tags.iter().map(|t| (*t).to_owned()).collect();
-        let all = decide_all(&packages, &before, &tags, &TagFormat::default(), &CrateTagFormat::default(), pull_request);
+        let all = decide_all(&packages, &before, &tags, &TagFormat::default(), &CrateTagFormat::default(), pull_request, false);
         Ok(all.map_err(|e| e.to_string())?.into_iter().map(|c| (c.decision.mode, c.decision.tag)).collect())
     }
 
@@ -657,7 +801,7 @@ mod tests {
         let packages: Vec<_> = follower.iter().map(|(p, _)| p.clone()).collect();
         let all = |packages: &[Package]| {
             let before = Previous { root: None, crates: vec![Some(v("1.0.0")); packages.len()] };
-            decide_all(packages, &before, &[], &format, &CrateTagFormat::default(), None)
+            decide_all(packages, &before, &[], &format, &CrateTagFormat::default(), None, false)
         };
         assert!(all(&packages).unwrap_err().to_string().contains("also one of a crate with its own version"));
         assert!(all(&packages[1..]).is_ok(), "nothing follows the root, whose format isn't used");
@@ -669,7 +813,7 @@ mod tests {
             let packages = [package("a", "2.0.0", false, publish), package("f", "2.0.0", false, true)];
             let before = Previous { root: Some(v(root)), crates: vec![publish.then(|| v(before)), Some(v(root))] };
             let tags: Vec<_> = tags.iter().map(|t| (*t).to_owned()).collect();
-            let all = decide_all(&packages, &before, &tags, &TagFormat::default(), &CrateTagFormat::default(), None);
+            let all = decide_all(&packages, &before, &tags, &TagFormat::default(), &CrateTagFormat::default(), None, false);
             all.map(|all| all.iter().map(|c| c.decision.mode).collect::<Vec<_>>()).map_err(|e| e.to_string())
         };
         let (release, skip) = (Mode::Release, Mode::Skip);
@@ -695,8 +839,196 @@ mod tests {
         assert!(err((own("bad", "1.0.0"), Some("0.9.0")), &["bad/0.9.0"]).contains("is the crate tag format"));
         assert_eq!(decided(&[], &[], None).unwrap_err(), "the workspace has no crate");
         let none = Previous { root: None, crates: Vec::new() };
-        let short = decide_all(&[good.0], &none, &[], &TagFormat::default(), &CrateTagFormat::default(), None);
+        let short = decide_all(&[good.0], &none, &[], &TagFormat::default(), &CrateTagFormat::default(), None, false);
         assert!(short.is_err(), "a crate without its version before");
+    }
+
+    #[test]
+    fn untagged_releases_each_crate_without_a_tag() {
+        let decided = |crates: &[(Package, Option<&str>)], root: &str, tags: &[&str], pull: Option<&PullRequest>| {
+            let packages: Vec<_> = crates.iter().map(|(p, _)| p.clone()).collect();
+            let before = Previous { root: Some(v(root)), crates: crates.iter().map(|(_, b)| b.map(v)).collect() };
+            let tags: Vec<_> = tags.iter().map(|t| (*t).to_owned()).collect();
+            let all = decide_all(&packages, &before, &tags, &TagFormat::default(), &CrateTagFormat::default(), pull, true);
+            all.map(|all| all.iter().map(|c| c.decision.mode).collect::<Vec<_>>()).map_err(|e| e.to_string())
+        };
+        let (release, dry, skip) = (Mode::Release, Mode::DryRun, Mode::Skip);
+        let same = [
+            (own("late", "1.1.0"), Some("1.1.0")),
+            (own("out", "3.0.0"), Some("3.0.0")),
+            (package("private", "1.1.0", true, false), None),
+            (package("f", "2.0.0", false, true), Some("2.0.0")),
+            (package("g", "2.0.0", false, true), Some("2.0.0")),
+        ];
+        // `out` is far above the others: each crate's newest is among its own tags.
+        let tags = ["late-v1.0.0", "out-v3.0.0", "v1.9.0"];
+        assert_eq!(decided(&same, "2.0.0", &tags, None), Ok(vec![release, skip, skip, release, release]));
+        let pull = PullRequest { release: false, build_change: None };
+        assert_eq!(decided(&same, "2.0.0", &tags, Some(&pull)), Ok(vec![dry, skip, skip, dry, dry]));
+        assert_eq!(decided(&same, "2.0.0", &["late-v1.1.0", "out-v3.0.0", "v2.0.0"], None), Ok(vec![skip; 5]));
+
+        let err = |tags: &[&str]| decided(&same, "2.0.0", tags, None).unwrap_err();
+        let below = "late (crates/late/Cargo.toml): 1.1.0 has no tag, but late-v1.2.0 is already out";
+        assert_eq!(err(&["late-v1.2.0", "out-v3.0.0", "v2.0.0"]), below);
+        let below = "f (crates/f/Cargo.toml): 2.0.0 has no tag, but v2.1.0 is already out";
+        assert_eq!(err(&["late-v1.1.0", "out-v3.0.0", "v2.1.0"]), below);
+        // The tag decides although the version stayed the same, so one in another format is refused.
+        assert!(err(&["late/1.1.0", "out-v3.0.0", "v2.0.0"]).contains("is the crate tag format"));
+
+        // A crate that starts to follow goes out with the root's release only while that is still to come.
+        let joins = [(package("a", "2.0.0", false, true), Some("0.5.0")), (package("f", "2.0.0", false, true), Some("2.0.0"))];
+        assert_eq!(decided(&joins, "2.0.0", &["v1.9.0"], None), Ok(vec![release, release]));
+        assert!(decided(&joins, "2.0.0", &["v2.0.0"], None).unwrap_err().contains("raise the root's too"));
+    }
+
+    #[test]
+    fn untagged_does_not_release_again_what_is_out_under_the_crates_own_tag() {
+        let decided = |before: &str, tags: &[&str], pull: Option<&PullRequest>| {
+            let packages = [package("a", "2.0.0", false, true), package("f", "2.0.0", false, true)];
+            let before = Previous { root: Some(v("2.0.0")), crates: vec![Some(v(before)), Some(v("2.0.0"))] };
+            let tags: Vec<_> = tags.iter().map(|t| (*t).to_owned()).collect();
+            let all = decide_all(&packages, &before, &tags, &TagFormat::default(), &CrateTagFormat::default(), pull, true);
+            let of = |c: CrateDecision| (c.decision.mode, c.decision.tag, c.decision.why);
+            all.map(|all| all.into_iter().map(of).collect::<Vec<_>>()).map_err(|e| e.to_string())
+        };
+        let row = |mode, tag: &str, why: &str| (mode, tag.to_owned(), why.to_owned());
+        let goes_out = row(Mode::Release, "v2.0.0", "2.0.0 has no tag yet");
+
+        // It had this version itself, now or on an earlier push, or takes it now.
+        let out = row(Mode::Skip, "a-v2.0.0", "the version is still 2.0.0");
+        assert_eq!(decided("2.0.0", &["v1.9.0", "a-v2.0.0"], None), Ok(vec![out, goes_out.clone()]));
+        let out = row(Mode::Skip, "a-v2.0.0", "a-v2.0.0 already exists");
+        assert_eq!(decided("0.5.0", &["v1.9.0", "a-v2.0.0"], None), Ok(vec![out.clone(), goes_out.clone()]));
+        assert_eq!(decided("0.5.0", &["v2.0.0", "a-v2.0.0"], None).unwrap()[0], out, "nothing was missed");
+        let pull = PullRequest { release: false, build_change: None };
+        let modes: Vec<_> = decided("2.0.0", &["v1.9.0", "a-v2.0.0"], Some(&pull)).unwrap().into_iter().map(|d| d.0).collect();
+        assert_eq!(modes, [Mode::Skip, Mode::DryRun]);
+
+        // Its tag for another version, or another crate's for this one, doesn't say it is out.
+        for other in ["a-v1.0.0", "b-v2.0.0"] {
+            assert_eq!(decided("2.0.0", &["v1.9.0", other], None), Ok(vec![goes_out.clone(), goes_out.clone()]), "{other}");
+        }
+    }
+
+    #[test]
+    fn untagged_refuses_a_follower_below_its_own_highest_tag() {
+        let decided = |tags: &[&str], pull: Option<&PullRequest>| {
+            let packages = [package("a", "2.0.0", false, true), package("f", "2.0.0", false, true)];
+            let before = Previous { root: Some(v("2.0.0")), crates: vec![Some(v("2.0.0")); 2] };
+            let tags: Vec<_> = tags.iter().map(|t| (*t).to_owned()).collect();
+            let all = decide_all(&packages, &before, &tags, &TagFormat::default(), &CrateTagFormat::default(), pull, true);
+            all.map(|all| all.iter().map(|c| c.decision.mode).collect::<Vec<_>>()).map_err(|e| e.to_string())
+        };
+        // The push that lowered it failed, and this is a later one.
+        let below = "a (crates/a/Cargo.toml): 2.0.0 has no tag, but a-v2.1.0 is already out";
+        assert_eq!(decided(&["v1.9.0", "a-v1.0.0", "a-v2.1.0"], None).unwrap_err(), below);
+        let pull = PullRequest { release: false, build_change: None };
+        assert_eq!(decided(&["v1.9.0", "a-v2.1.0"], Some(&pull)).unwrap_err(), below);
+        assert_eq!(decided(&["v1.9.0", "a-v1.0.0"], None), Ok(vec![Mode::Release; 2]), "it was below the root's");
+        assert_eq!(decided(&["v2.0.0", "a-v2.1.0"], None), Ok(vec![Mode::Skip; 2]), "nothing is released");
+        assert_eq!(decided(&["v1.9.0", "a-v2.0.0", "a-v2.1.0"], None), Ok(vec![Mode::Skip, Mode::Release]), "it is out");
+    }
+
+    /// The mode of each crate, for a pushed tag.
+    fn tagged(packages: &[Package], name: &str) -> Result<Vec<Mode>, String> {
+        let all = decide_tag(packages, name, &TagFormat::default(), &CrateTagFormat::default()).map_err(|e| e.to_string())?;
+        assert!(all.iter().all(|c| c.before.is_none()));
+        Ok(all.iter().map(|c| c.decision.mode).collect())
+    }
+
+    #[test]
+    fn a_tag_releases_the_crate_it_names() {
+        let packages = [
+            own("a", "1.1.0"),
+            own("a-b", "1.1.0"),
+            package("f", "2.0.0", false, true),
+            package("g", "2.0.0", false, true),
+            package("h", "2.0.0", false, false),
+            package("private", "0.1.0", true, false),
+        ];
+        let (release, skip) = (Mode::Release, Mode::Skip);
+        assert_eq!(tagged(&packages, "a-v1.1.0"), Ok(vec![release, skip, skip, skip, skip, skip]));
+        assert_eq!(tagged(&packages, "a-b-v1.1.0"), Ok(vec![skip, release, skip, skip, skip, skip]));
+        assert_eq!(tagged(&packages, "v2.0.0"), Ok(vec![skip, skip, release, release, skip, skip]), "all that follow the root");
+        assert_eq!(tagged(&packages, "private-v0.1.0"), Ok(vec![skip; 6]), "never released");
+
+        let err = |name: &str| tagged(&packages, name).unwrap_err();
+        assert_eq!(err("a-v1.2.0"), "a (crates/a/Cargo.toml): tag a-v1.2.0 doesn't match the version, 1.1.0");
+        assert!(err("v1.1.0").contains("doesn't match the version, 2.0.0"));
+        for other in ["nightly", "a/1.1.0", "c-v1.1.0", "a-v1.1", "2.0.0"] {
+            assert!(err(other).starts_with(&format!("tag `{other}` is no crate's")), "{other}");
+        }
+        assert!(tagged(&packages[..2], "v2.0.0").unwrap_err().contains("is no crate's"), "nothing follows the root");
+        assert_eq!(tagged(&[], "v2.0.0").unwrap_err(), "the workspace has no crate");
+
+        // The root's format can hold a crate's tag too.
+        let (root, each) = (TagFormat::parse("{version}").unwrap(), CrateTagFormat::parse("1.0.0-{name}.{version}").unwrap());
+        let both = decide_tag(&packages, "1.0.0-a.1.1.0", &root, &each).unwrap_err().to_string();
+        assert_eq!(both, "tag `1.0.0-a.1.1.0` could be `1.0.0-a.{version}` or `{version}`");
+    }
+
+    #[test]
+    fn a_run_by_hand_rehearses_every_crate_that_can_be_published() {
+        let packages = [own("a", "1.1.0"), package("f", "2.0.0", false, true), package("private", "0.1.0", true, false)];
+        let all = decide_manual(&packages, &TagFormat::default(), &CrateTagFormat::default()).unwrap();
+        let all: Vec<_> = all.iter().map(|c| (c.decision.mode, c.decision.tag.as_str(), c.decision.needs_entry)).collect();
+        assert_eq!(all, [(Mode::DryRun, "a-v1.1.0", false), (Mode::DryRun, "v2.0.0", false), (Mode::Skip, "private-v0.1.0", false)]);
+        assert!(decide_manual(&[], &TagFormat::default(), &CrateTagFormat::default()).is_err());
+    }
+
+    /// What is said of the changelogs for `packages`, all at 1.0.0 before, and which were read.
+    fn covered(packages: &[Package], pull: Option<&PullRequest>, file: &str, files: &[(&str, &str)]) -> (Result<(), String>, Vec<String>) {
+        let before = Previous { root: Some(v("1.0.0")), crates: packages.iter().map(|p| p.publish.then(|| v("1.0.0"))).collect() };
+        let decided = decide_all(packages, &before, &[], &TagFormat::default(), &CrateTagFormat::default(), pull, false).unwrap();
+        let mut asked = Vec::new();
+        let read = |path: &str| {
+            asked.push(path.to_owned());
+            files.iter().find(|(p, _)| *p == path).map(|(_, text)| (*text).to_owned()).ok_or_else(|| Error(format!("no {path}")))
+        };
+        let said = check_changelogs(&decided, file, read).map_err(|e| e.to_string());
+        (said, asked)
+    }
+
+    #[test]
+    fn each_release_needs_an_entry_in_its_own_changelog() {
+        let packages = [own("a", "1.1.0"), own("same", "1.0.0"), package("f", "2.0.0", false, true), package("g", "2.0.0", false, true)];
+        let (a, root) = ("## a 1.1.0\n- New\n", "## 2.0.0\n- New\n");
+        let read = |files: &[(&str, &str)]| covered(&packages, None, "CHANGELOG.md", files);
+        let (said, asked) = read(&[("crates/a/CHANGELOG.md", a), ("CHANGELOG.md", root)]);
+        assert_eq!(said, Ok(()));
+        assert_eq!(asked, ["crates/a/CHANGELOG.md", "CHANGELOG.md"], "none for a crate that stays, the root's once");
+        let missing = "a (crates/a/Cargo.toml): crates/a/CHANGELOG.md has no entry for 1.1.0";
+        assert_eq!(read(&[("crates/a/CHANGELOG.md", "## b 1.1.0\n- New"), ("CHANGELOG.md", root)]).0.unwrap_err(), missing);
+        let empty = read(&[("crates/a/CHANGELOG.md", "## 1.1.0\n"), ("CHANGELOG.md", root)]).0.unwrap_err();
+        assert!(empty.ends_with("has a section for 1.1.0, but it is empty"), "{empty}");
+        let missing = "f (crates/f/Cargo.toml): CHANGELOG.md has no entry for 2.0.0";
+        assert_eq!(read(&[("crates/a/CHANGELOG.md", a), ("CHANGELOG.md", "## f 2.0.0\n- New")]).0.unwrap_err(), missing);
+        assert_eq!(read(&[("CHANGELOG.md", root)]).0.unwrap_err(), "no crates/a/CHANGELOG.md", "unreadable is an error");
+
+        // The root package's name may come first only when the changelog is its own.
+        let at_root = |own_version| Package { path: ".".into(), ..package("r", "2.0.0", own_version, true) };
+        let named = [("CHANGELOG.md", "## r 2.0.0\n- New")];
+        assert_eq!(covered(&[at_root(false), packages[2].clone()], None, "CHANGELOG.md", &named).0, Ok(()));
+        assert_eq!(covered(&[at_root(true)], None, "./CHANGELOG.md", &[("./CHANGELOG.md", named[0].1)]).0, Ok(()));
+        assert!(covered(&[at_root(true), packages[2].clone()], None, "CHANGELOG.md", &named).0.unwrap_err().starts_with("f "));
+
+        // One file for several crates can't say whose version a heading is.
+        for outside in ["../CHANGELOG.md", "/CHANGELOG.md", "docs/../../x", ""] {
+            assert!(covered(&packages, None, outside, &[]).0.unwrap_err().contains("isn't a path inside"), "{outside}");
+        }
+    }
+
+    #[test]
+    fn only_a_pull_request_that_releases_needs_an_entry() {
+        let packages = [own("a", "1.1.0"), own("same", "1.0.0"), package("private", "1.1.0", true, false)];
+        let asked = |packages: &[Package], release, build: Option<&str>| {
+            let pull = PullRequest { release, build_change: build.map(Into::into) };
+            covered(packages, Some(&pull), "C", &[("crates/a/C", "## 1.1.0\n- New")])
+        };
+        let one = (Ok(()), vec!["crates/a/C".to_owned()]);
+        assert_eq!(asked(&packages, false, None), one, "its merge releases");
+        assert_eq!(asked(&packages, true, Some("ci/")), one, "neither the branch nor a build path releases the others");
+        assert_eq!(asked(&packages[1..], true, Some("ci/")), (Ok(()), vec![]));
     }
 
     #[cfg(feature = "cli")]
@@ -706,7 +1038,7 @@ mod tests {
         let build = PullRequest { release: false, build_change: Some("ci/x\nmode=release\r\"'<<EOF".into()) };
         let text = |before: &[Option<Version>], pull: Option<&PullRequest>| {
             let before = Previous { root: None, crates: before.to_vec() };
-            output(&decide_all(&packages, &before, &[], &TagFormat::default(), &CrateTagFormat::default(), pull).unwrap())
+            output(&decide_all(&packages, &before, &[], &TagFormat::default(), &CrateTagFormat::default(), pull, false).unwrap())
         };
         let keys = |text: &str| text.split(['\n', '\r']).map(|l| l.split('=').next().unwrap().to_owned()).collect::<Vec<_>>();
         let json = |text: &str, line: usize, key: &str| -> serde_json::Value {
