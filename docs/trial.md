@@ -89,8 +89,8 @@ not named: each was raised in another commit, which a push of its own would have
 - **gitoxide:** yes, with `--per-crate`: it releases dozens of crates together. Without it, one crate at a time.
   `--changelog` with `--per-crate` came after these runs and wasn't tried on it
   ([#119](https://github.com/tinkworks/release-plan/issues/119)).
-- **nushell:** `tag` and `pr` fit. `push` doesn't while the version is raised ahead of a release
-  ([#129](https://github.com/tinkworks/release-plan/issues/129)).
+- **nushell:** `tag` and `pr` fit. `push` doesn't while the version is raised ahead of a release. Since then there is
+  `--raised-ahead` for that ([#129](https://github.com/tinkworks/release-plan/issues/129)); nushell wasn't replayed with it.
 
 ## Run it again
 

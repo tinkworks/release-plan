@@ -51,6 +51,31 @@ fn a_push_is_decided_from_the_history_and_the_tags() {
 }
 
 #[test]
+fn regression_129_a_version_raised_ahead_is_no_release() {
+    let root = repo("raised-ahead");
+    set_version(&root, "1.1.1");
+    let first = |args: &[&str]| {
+        let (code, out) = release_plan(&root, args);
+        (code, out.lines().take(2).collect::<Vec<_>>().join(" "))
+    };
+    let push = ["push", "--raised-ahead", "--before", "HEAD^"];
+    let pr = ["pr", "--raised-ahead", "--branch", "next", "--base", "HEAD^"];
+    // 1.1.0 isn't out: 1.1.1 is a release that follows one that failed.
+    assert_eq!(first(&push), (Some(0), "mode=release why=the version went from 1.1.0 to 1.1.1".into()));
+    assert!(first(&pr).1.starts_with("mode=dry-run why=merging this releases"));
+    git(&root, &["tag", "v1.1.0", "HEAD^"]);
+    assert_eq!(first(&push), (Some(0), "mode=skip why=1.1.1 opens the next version: v1.1.0 is out".into()));
+    assert!(first(&pr).1.starts_with("mode=skip "), "{:?}", first(&pr));
+    assert!(first(&["push", "--before", "HEAD^"]).1.starts_with("mode=release "), "only when asked");
+    // The release itself is another raise.
+    set_version(&root, "1.2.0");
+    assert_eq!(first(&push), (Some(0), "mode=release why=the version went from 1.1.1 to 1.2.0".into()));
+    for other in ["--untagged", "--per-crate"] {
+        assert_eq!(release_plan(&root, &["push", "--raised-ahead", other, "--before", "HEAD^"]).0, Some(2), "{other}");
+    }
+}
+
+#[test]
 fn untagged_releases_what_no_push_raised() {
     let root = repo("untagged");
     git(&root, &["tag", "v-next"]);
