@@ -13,7 +13,7 @@ Decides what a push, tag or pull request would release, before anything builds.
 - `src/crates.rs`: the decision for every crate (`--per-crate`): each one's version before, from the manifests the
   change touched, its own tags, and the output. The rules are `decide_crate` in `decide.rs`. No git or files.
 - `src/members.rs`: the workspace members, found as Cargo finds them: those with versions of their own, to name them
-  when only the root's version is judged, and all of them for `crates.rs`. No files; `main.rs` reads them. The one exception to "work grows with the change"
+  when only the root's version is judged, and all of them for `crates.rs`. No files; `main.rs` reads them. One of two exceptions to "work grows with the change"
   below: it reads every member's manifest, up to the limits at its top.
 - `src/advance.rs`: the branch kept at the newest green commit, fast-forward only (never backwards, never
   rewriting). No git.
@@ -23,7 +23,8 @@ Decides what a push, tag or pull request would release, before anything builds.
 - `src/package.rs` (only with `cli`): the release archives' names and contents. No files.
 - `src/desktop.rs` (only with `cli`): a Rune desktop app's macOS bundle, and the receipt that says it is ready. No files.
 - `src/attest.rs` (only with `cli`): pre-push attestations, signed and verified, and which changes can't use one. No
-  files or git; `main.rs` lists the trees, runs the gate's `--plan` and reads `refs/attest/<commit>`.
+  files or git; `main.rs` lists the trees, runs the gate's `--plan` and reads `refs/attest/<commit>`. The other
+  exception to "work grows with the change": what is signed is the whole tree, so `main.rs` lists all of the commit's.
 - `src/brew.rs`, `src/binstall.rs`, `src/preflight.rs`, `src/notes.rs`, `src/init.rs`, `src/release.rs` (only with
   `cli`): the Homebrew formula, the binstall metadata check, the release setup check, the release notes text, the
   one-time setup, the release pull request's guard and body, and the release archives' names. No I/O;

@@ -552,7 +552,7 @@ release-plan attest check --base "$BASE_SHA" --head "$HEAD_SHA" --branch "$HEAD_
 | --- | --- | --- |
 | `verified` | 0 | A listed key signed that every check this pull request needs passed on exactly the head's tree |
 | `none` | 0 | GitHub has no `refs/attest/<head>` |
-| `ineligible` | 0 | A release's pull request (`--release-prefix`, `release/`), or one that changes what the checks are (`.github/`, `ci/`, `scripts/ci/`, `ci-verdict.toml`, `deny.toml`, the gate, the list of signers) or how they are built (root `Cargo.toml` and `Cargo.lock`, `.cargo/`, `rust-toolchain`, `rust-toolchain.toml`) |
+| `ineligible` | 0 | A release's pull request (`--release-prefix`, `release/`), or one that changes what the checks are (`.github/`, `ci/`, `scripts/ci/`, `ci-verdict.toml`, `deny.toml`, the gate, the list of signers) or how they are built (root `Cargo.toml` and `Cargo.lock`, `.cargo/`, `rust-toolchain`, `rust-toolchain.toml`), or that puts a link, a submodule or a file where a directory of one of these goes |
 | `rejected` | 1 | The signer isn't listed at the base, the signature is wrong, it is for another tree, a check failed or a needed one didn't run |
 
 Exit code 0 is not a pass: skip a check only on `attest=verified`. What a pull request needs is what its gate says:

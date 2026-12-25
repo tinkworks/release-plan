@@ -275,7 +275,11 @@ pub fn verify<'a>(attestation: &Attestation, entries: &[Entry], signers: &'a Sig
 /// Why a pull request that changes the paths `changed` can't use an attestation, if it can't: it changes what decides
 /// what a green means, `policy` (the gate and the list of signers) included, or how the checks are built.
 pub fn ineligible<'a>(changed: impl IntoIterator<Item = &'a str>, policy: &[&str]) -> Option<String> {
-    let under = |listed: &[&str], path: &str| listed.iter().any(|l| if l.ends_with('/') { path.starts_with(l) } else { path == *l });
+    // Git lists only what is in a directory. A path that is itself a directory above a listed one is a link, a submodule
+    // or a file in its place, and what is read through a link isn't in the diff.
+    let above = |path: &str, listed: &str| listed.strip_prefix(path).is_some_and(|rest| rest.starts_with('/'));
+    let covers = |listed: &str, path: &str| path == listed || (listed.ends_with('/') && path.starts_with(listed)) || above(path, listed);
+    let under = |listed: &[&str], path: &str| listed.iter().any(|l| covers(l, path));
     changed.into_iter().find_map(|path| {
         let why = if under(&POLICY, path) || under(policy, path) {
             "what the checks are"
@@ -484,6 +488,14 @@ mod tests {
             assert_eq!(ask(path), Some(format!("it changes {path} (how the checks are built)")));
         }
         for path in ["docs/guide.md", "scripts/release/release.sh", "crates/a/Cargo.toml", "circus/a", "a/ci/b"] {
+            assert_eq!(ask(path), None, "{path}");
+        }
+        // Git lists no directories: this is a link, a submodule or a file where one with a listed path goes.
+        for path in [".github", "ci", "scripts/ci", "scripts", "who"] {
+            assert_eq!(ask(path), Some(format!("it changes {path} (what the checks are)")));
+        }
+        assert_eq!(ask(".cargo"), Some("it changes .cargo (how the checks are built)".into()));
+        for path in ["c", ".carg", ".cargo2", "script", "a/scripts", "docs/ci"] {
             assert_eq!(ask(path), None, "{path}");
         }
         assert_eq!(ineligible([], &policy), None);
