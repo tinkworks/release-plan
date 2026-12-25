@@ -842,6 +842,95 @@ fn regression_137_scope_passes_exactly_the_bump_of_a_virtual_workspace() {
     assert!(out.starts_with("only=false\nwhy=can't tell which crates share the version: "), "{out}");
 }
 
+/// `a`, the root package, and `d` share the workspace's 0.1.0; the member `b` has `version`. `workspace`, `a` and `d` are
+/// more lines of the root manifest's end, of `a`'s dependencies and of `d`'s manifest.
+fn pinned_workspace(name: &str, version: &str, [workspace, a, d]: [&str; 3], lock: &str) -> PathBuf {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&root);
+    write(
+        &root,
+        "Cargo.toml",
+        &format!(
+            "[workspace]\nmembers = [\"b\", \"d\"]\n\n[workspace.package]\nversion = \"0.1.0\"\n\n[package]\nname = \"a\"\nversion.workspace = true\nedition = \"2021\"\n\n[dependencies]\n{a}\n{workspace}\n"
+        ),
+    );
+    write(&root, "b/Cargo.toml", &package("b", &format!("{version}\nedition = \"2021\"")));
+    write(&root, "d/Cargo.toml", &package("d", &format!("version.workspace = true\nedition = \"2021\"\n{d}")));
+    write(&root, "Cargo.lock", lock);
+    for lib in ["src/lib.rs", "b/src/lib.rs", "d/src/lib.rs"] {
+        write(&root, lib, "");
+    }
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "base"]);
+    git(&root, &["tag", "base"]);
+    root
+}
+
+/// `Cargo.lock` in the format `version = N`, or the first one without; each package with the lines of its dependencies.
+fn pinned_lock(format: &str, packages: [(&str, &str); 3]) -> String {
+    let packages = packages.map(|(name, dependency)| {
+        let list = if dependency.is_empty() { String::new() } else { format!("dependencies = [\n \"{dependency}\",\n]\n") };
+        format!("[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n{list}")
+    });
+    format!("{format}{}", packages.join("\n"))
+}
+
+#[test]
+fn bump_and_scope_refuse_what_cargo_would() {
+    let shares = "version.workspace = true";
+    let exact = "[dependencies]\nb = { path = \"../b\", version = \"=0.1.0\" }";
+    let v4 = "version = 4\n\n";
+    let a_on_b = pinned_lock(v4, [("a", "b"), ("b", ""), ("d", "")]);
+    let d_on_b = pinned_lock(v4, [("a", ""), ("b", ""), ("d", "b")]);
+    let first = pinned_lock("", [("a", "b 0.1.0"), ("b", ""), ("d", "")]);
+    let root_pin = "b = { path = \"b\", version = \"=0.1.0\" }";
+    let shared_pin = "\n[workspace.dependencies]\nb = { path = \"b\", version = \"0.1.0\" }";
+    let own = "version = \"0.1.0\"";
+    let pin = |why: &str| format!("Cargo would refuse the workspace at 0.1.1: {why}. Change the pin first");
+    let member = "d/Cargo.toml wants b \"=0.1.0\", and b is 0.1.1";
+    let in_root = "Cargo.toml wants b \"=0.1.0\", and b is 0.1.1";
+    let moved = "Cargo.toml wants b \"0.1.1\", and b is 0.1.0";
+    let listed = "Cargo.lock has b's version in a list of dependencies too, so it isn't only on its own line: move it with `cargo update --workspace`";
+    let in_lock = format!("Cargo.lock: a bump to 0.1.1 can't write it: {listed}");
+    let cases = [
+        ("pin-of-the-root", shares, ["", root_pin, ""], &a_on_b, pin(in_root), in_root),
+        ("pin-of-a-member", shares, ["", "", exact], &d_on_b, pin(member), member),
+        ("pin-of-the-workspace", own, [shared_pin, "b.workspace = true", ""], &a_on_b, pin(moved), moved),
+        ("first-lock-format", shares, ["", "b = { path = \"b\" }", ""], &first, listed.to_owned(), &in_lock),
+    ];
+    for (name, version, extra, lock, refusal, why) in cases {
+        let root = pinned_workspace(name, version, extra, lock);
+        let cargo = || {
+            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let args = ["metadata", "--locked", "--offline", "--format-version", "1"];
+            Command::new(cargo).args(args).current_dir(&root).output().expect("run cargo").status.success()
+        };
+        assert!(cargo(), "{name}: Cargo takes it before the bump");
+        let read = |path: &str| std::fs::read_to_string(root.join(path)).expect("read");
+        let before = read("Cargo.toml");
+        let (code, out, err) = release_plan_err(&root, &["bump", "--released", "0.1.0"]);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{name}: {err}");
+        assert!(err.contains(&refusal), "{name}: {err}");
+        assert_eq!((read("Cargo.toml"), &read("Cargo.lock")), (before.clone(), lock), "{name}: nothing is written");
+        // The change by hand, which Cargo refuses: `scope` doesn't pass it either.
+        write(&root, "Cargo.toml", &before.replace("version = \"0.1.0\"", "version = \"0.1.1\""));
+        let own_entry = "name = \"b\"\nversion = \"0.1.0\"";
+        let mut moved = lock.replace("\nversion = \"0.1.0\"", "\nversion = \"0.1.1\"");
+        if version == own {
+            moved = moved.replace(&own_entry.replace("0.1.0", "0.1.1"), own_entry);
+        }
+        write(&root, "Cargo.lock", &moved);
+        assert!(!cargo(), "{name}: Cargo refuses it after a bump");
+        git(&root, &["commit", "-qam", "bump"]);
+        assert_eq!(
+            release_plan(&root, &["scope", "--base", "base", "--head", "HEAD"]),
+            (Some(0), format!("only=false\nwhy={why}\n")),
+            "{name}"
+        );
+    }
+}
+
 /// A root package with a version of its own, beside the workspace's: `bump` leaves it, so a change that moves it is no bump.
 #[test]
 fn scope_refuses_a_root_version_that_bump_would_not_write() {

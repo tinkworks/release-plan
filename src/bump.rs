@@ -241,7 +241,8 @@ pub fn lockfile(text: &str, name: &str, version: &Version) -> Result<String, Err
 /// # Errors
 ///
 /// When the lock file can't be read, has no one entry of a name's own, has another package of a name that moves (then
-/// the version is also written where others depend on it), or the result would be more than a bump.
+/// the version is also written where others depend on it), is in Cargo's first format (which writes it there always), or
+/// the result would be more than a bump.
 pub fn shared_lockfile(text: &str, names: &[String], version: &Version) -> Result<String, Error> {
     let names: BTreeSet<&str> = names.iter().map(String::as_str).collect();
     let new = version.to_string();
@@ -260,6 +261,16 @@ pub fn shared_lockfile(text: &str, names: &[String], version: &Version) -> Resul
                 "Cargo.lock has another package named {name}, so {name}'s version isn't only on its own line: move it with `cargo update --workspace`"
             )));
         }
+    }
+    // `"b 0.1.0"` in a `dependencies` list, as Cargo wrote it until the lock file's version 2: the old version would stay.
+    let packages = before.get("package").and_then(Value::as_array).into_iter().flatten();
+    let listed = packages.filter_map(|p| p.get("dependencies")?.as_array()).flatten().filter_map(Value::as_str);
+    if let Some((name, _)) =
+        listed.filter_map(|dep| dep.split_once(' ')).find(|(name, _)| old_versions.get(*name).is_some_and(|v| !is_new(v)))
+    {
+        return Err(Error(format!(
+            "Cargo.lock has {name}'s version in a list of dependencies too, so it isn't only on its own line: move it with `cargo update --workspace`"
+        )));
     }
     // Each `[[package]]` entry, then its lines: edit the version line of those with one of the names and no source.
     let mut out = String::with_capacity(text.len() + 8);

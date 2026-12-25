@@ -1102,7 +1102,12 @@ fn bump_write(root: &Path, released: &Version) -> anyhow::Result<Bumped> {
         names.dedup();
         names
     };
-    let mut files = vec![("Cargo.toml", text.clone(), bump::manifest(&text, &next).context("Cargo.toml")?)];
+    let bumped = bump::manifest(&text, &next).context("Cargo.toml")?;
+    let mut listed = 0;
+    let dirs = |dir: &str| directories(&root.join(dir), &mut listed);
+    let unmet = members::unmet_pins(&bumped, |path| read_if_there(&root.join(path)), dirs)?;
+    ensure!(unmet.is_empty(), "Cargo would refuse the workspace at {next}: {}. Change the pin first", unmet.join("; "));
+    let mut files = vec![("Cargo.toml", text.clone(), bumped)];
     if let Some(lock) = lock {
         let mut listed = 0;
         let dirs = |dir: &str| directories(&root.join(dir), &mut listed);
@@ -3030,9 +3035,10 @@ fn why_not_bump(
     binary_json: Option<&str>,
 ) -> anyhow::Result<Option<String>> {
     let has = |path: &str| changes.iter().any(|c| c.path == path);
+    let (moves, mut locked) = (has("Cargo.toml"), has("Cargo.lock"));
     // A new version belongs in Cargo.lock too: one that the diff leaves as it is has to have it already.
-    if has("Cargo.toml")
-        && !has("Cargo.lock")
+    if moves
+        && !locked
         && let Some(lock) = text_at(root, head, "Cargo.lock")?
     {
         let mode = || "100644".to_owned();
@@ -3044,22 +3050,31 @@ fn why_not_bump(
             old: lock.clone(),
             new: lock,
         });
-    } else if !has("Cargo.lock") {
-        return Ok(scope::why_not(changes, name, binary_json));
+        locked = true;
     }
     // A bump changes no member's manifest, so those at `head` say what they said before it.
+    let read = |path: &str| text_at(root, head, path);
     let dirs = |dir: &str| -> anyhow::Result<Vec<String>> {
         let tree = format!("{head}:{}", if dir == "." { "" } else { dir });
         let names = git(root, &["ls-tree", "-d", "-z", "--name-only", "--full-tree", "--end-of-options", &tree])?;
         Ok(names.split_terminator('\0').map(str::to_owned).collect())
     };
-    let shared = members::sharing(manifest, |path| text_at(root, head, path), dirs)?;
-    let version = manifest::version(manifest)?;
-    let shared = scope::Shared { names: &shared, version: &version };
-    Ok(match name {
-        Some(name) => scope::why_not_shared(changes, name, shared, binary_json),
-        None => scope::why_not_virtual(changes, shared, binary_json),
-    })
+    let why = if locked {
+        let shared = members::sharing(manifest, read, dirs)?;
+        let version = manifest::version(manifest)?;
+        let shared = scope::Shared { names: &shared, version: &version };
+        match name {
+            Some(name) => scope::why_not_shared(changes, name, shared, binary_json),
+            None => scope::why_not_virtual(changes, shared, binary_json),
+        }
+    } else {
+        scope::why_not(changes, name, binary_json)
+    };
+    if why.is_some() || !moves {
+        return Ok(why);
+    }
+    // Only versions move, but Cargo has to take the result.
+    Ok(members::unmet_pins(manifest, read, dirs)?.into_iter().next())
 }
 
 /// The text of the file at `path`, from the top of the repository, in the commit `rev`; `None` when it isn't there.
