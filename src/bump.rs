@@ -1,7 +1,7 @@
 //! The bump pull request after a release: the version `main` moves to, and that version written into `Cargo.toml`,
-//! `Cargo.lock` and the README's pins. A virtual workspace moves its `workspace.package.version`, its internal path
-//! dependency pins and every own `Cargo.lock` entry together. When the root is a package, the `Cargo.lock` entries of the
-//! crates that share its version move with it. No git, no files.
+//! `Cargo.lock` and the README's pins. A virtual workspace moves its `workspace.package.version` and its internal path
+//! dependency pins together. In every workspace, the `Cargo.lock` entries of the crates that share the root's version
+//! move with it, and those of members with a version of their own stay. No git, no files.
 //!
 //! Versions are read from the parsed TOML. The text is edited only on the version's own line, and every edit is then
 //! checked as [`crate::scope`] checks a bump pull request: what it can't write as a bump is an error.
@@ -335,73 +335,19 @@ pub fn own_names(text: &str) -> Result<Vec<String>, Error> {
     Ok(names)
 }
 
-/// `Cargo.lock` with every no-source `[[package]]` entry's version (a virtual workspace's own crates) set to
-/// `version`.
+/// `Cargo.lock` with every own entry's version (no `source`) set to `version`: [`shared_lockfile`] for a workspace whose
+/// members all share its version. A member with a version of its own would move too, and Cargo then refuses the lock file:
+/// where there may be one, give [`shared_lockfile`] the names [`members::sharing`](crate::members::sharing) finds.
 ///
 /// # Errors
 ///
-/// When the lock file can't be read, has no own entry, an own entry's version isn't on its own line, or the result
-/// would be more than a bump.
+/// As [`shared_lockfile`]; also when there is no own entry.
 pub fn workspace_lockfile(text: &str, version: &Version) -> Result<String, Error> {
-    let own_versions = |text: &str| -> Result<BTreeMap<String, String>, Error> {
-        let lock = manifest::parse_at_most(text, scope::MAX_LOCK_BYTES)?;
-        let packages = lock.get("package").and_then(Value::as_array).ok_or_else(|| Error("Cargo.lock has no packages".into()))?;
-        let mut own = BTreeMap::new();
-        for package in packages.iter().filter_map(Value::as_table) {
-            if package.contains_key("source") {
-                continue;
-            }
-            let name =
-                package.get("name").and_then(Value::as_str).ok_or_else(|| Error("Cargo.lock has an own entry without a name".into()))?;
-            let entry_version = package
-                .get("version")
-                .and_then(Value::as_str)
-                .ok_or_else(|| Error(format!("Cargo.lock's own entry {name} has no version")))?;
-            if own.insert(name.to_owned(), entry_version.to_owned()).is_some() {
-                return Err(Error(format!("Cargo.lock has more than one own entry of {name}")));
-            }
-        }
-        if own.is_empty() {
-            return Err(Error("Cargo.lock has no entries of the workspace's own".into()));
-        }
-        Ok(own)
-    };
-    let new = version.to_string();
-    if own_versions(text)?.values().all(|v| v == &new) {
-        return Ok(text.to_owned());
+    let names = own_names(text)?;
+    if names.is_empty() {
+        return Err(Error("Cargo.lock has no entries of the workspace's own".into()));
     }
-    let mut out = String::with_capacity(text.len() + 8);
-    let mut entry: Vec<&str> = Vec::new();
-    let flush = |entry: &mut Vec<&str>, out: &mut String| {
-        let own = entry.iter().any(|l| set_value(l, "name", None, "name").is_some())
-            && !entry.iter().any(|l| l.trim_start().starts_with("source"));
-        let mut done = false;
-        for line in entry.drain(..) {
-            match set_value(line, "version", None, &new).filter(|_| own && !done) {
-                Some(edited) => {
-                    out.push_str(&edited);
-                    done = true;
-                }
-                None => out.push_str(line),
-            }
-        }
-    };
-    for line in text.split_inclusive('\n') {
-        if header(line).is_some() {
-            flush(&mut entry, &mut out);
-        }
-        entry.push(line);
-    }
-    flush(&mut entry, &mut out);
-    let before = own_versions(text)?;
-    let after = own_versions(&out)?;
-    if after.len() != before.len()
-        || !after.iter().all(|(name, v)| v == &new && before.contains_key(name))
-        || !scope::workspace_lock_ok(text, &out)
-    {
-        return Err(Error(format!("can't move the workspace's versions in Cargo.lock to {new} on their own lines")));
-    }
-    Ok(out)
+    shared_lockfile(text, &names, version)
 }
 
 /// The README with every `name@X.Y.Z` pin below `version`, the one just released, set to it. A pin that is already at
