@@ -511,6 +511,7 @@ release-plan package --label 0.4.0 --target x86_64-unknown-linux-gnu --binary ta
 release-plan smoke --label 0.4.0 --version 0.4.0 --target x86_64-unknown-linux-gnu
 release-plan package --app My-App --bundle-id com.example.my-app --version 0.4.0 --prefix my-app --binary … --label … --target …
 release-plan smoke --app My-App --bundle-id com.example.my-app --prefix my-app --label … --target … [--timeout 60]
+release-plan attest check --base "$BASE_SHA" --head "$HEAD_SHA" --branch "$HEAD_REF"    # see "Pre-push attestations"
 ```
 
 - `license` reads root `Cargo.toml`'s `[workspace.package]` (or `[package]`) license, the one place it is chosen. `--brew` writes `license "MIT"`, or `license any_of: [...]` for a choice.
@@ -526,15 +527,49 @@ release-plan smoke --app My-App --bundle-id com.example.my-app --prefix my-app -
 - `package` stages `<prefix>-<label>-<target>` (the executable and each `--file`, sorted by name so the archive's order is the same every machine) and makes the archive: `.tar.gz`, or `.zip` on a Windows target. It prints `archive=<path>`. `smoke` then checks that archive's SHA-256 against `--dist/SHA256SUMS`, unpacks it and runs its `--version`, which must print `<prefix> <version>`.
 - `package --app` packages a desktop app made with Rune. For an Apple target it makes `<name>.app`, with `--prefix` as the executable and an Info.plist from `--bundle-id`, `--version` (as X.Y.Z, without a prerelease) and `--min-macos` (else `$MACOSX_DEPLOYMENT_TARGET`, else 11.0), signs it ad hoc with `codesign`, and zips it and each `--file` with `ditto`, so it needs macOS. That signature is not a Developer ID, and the app is not notarized. For other targets the archive is the one without `--app`.
 - `smoke --app` checks the archive's SHA-256, unpacks it, launches the app with `RUNE_READY_DIR` set, and waits up to `--timeout` seconds for the receipt Rune writes when the app is ready; a current Rune writes it for an app that shows no window too. It fails (exit 2, with the end of the app's output) if the app exits before that or within a second after, if it only handed over to a copy that already runs, or if the receipt's text disagrees with its name. Then it stops the app and what the app started in its process group, with SIGTERM and after five seconds SIGKILL, also when it is itself stopped by Ctrl-C, SIGTERM or a closed terminal. For a Linux target it launches through `xvfb-run -a` on Mesa's software Vulkan (lavapipe) for the target's architecture, unless `VK_ICD_FILENAMES` names a driver; it installs neither.
-- rust-build's `scripts/ci/attest.sh`, which checks a signed pre-push run in a pull request's CI, isn't here.
 - `release X.Y.Z [--date D] [--base main] [--package-manifest PATH]...` opens the release pull request: it refuses a dirty tree, an existing tag or branch, branches `release/<tag>` (`release/vX.Y.Z` unless `--tag-format` says otherwise) from the base, sets the version (`set-version`), refreshes the lockfiles (`cargo update --workspace --offline`), cuts the changelog (`changelog cut`, today UTC by default), commits `Release <tag>`, pushes, and opens the pull request whose body is that section. It prints `pr=<url>`.
+
+## Pre-push attestations
+
+A repository's pre-push gate can sign what it checked on a commit, and a pull request's CI can verify that instead of
+running the checks again. This is not the build provenance of released files: that is `gh attestation`'s.
+
+```bash
+release-plan attest keygen ~/.config/attest/key.pk8     # a new key; prints its public key
+release-plan attest sign --key-file ~/.config/attest/key.pk8 --checks fmt,clippy,test --result pass > attestation
+release-plan attest check --base "$BASE_SHA" --head "$HEAD_SHA" --branch "$HEAD_REF"
+```
+
+- `keygen` writes an Ed25519 key that only its owner can read, and never replaces a file. The key counts once
+  `<public key> <name>` is a line of `ci/attest-signers.txt` on the pull request's base.
+- `sign` prints the attestation of `--commit` (`HEAD`): the hash of its tree, the checks that ran, the hash of its tool
+  pins (`ci/tools.txt` and `rust-toolchain.toml`), the result, and the signature. It runs no check itself, and reads the
+  commit, not the working tree: run the gate in a clean checkout of it. The gate stores the text as the file
+  `attestation` in a commit of its own, and pushes that as `refs/attest/<commit>`.
+- `check` prints `attest=` and `why=`:
+
+| `attest=` | Exit code | When |
+| --- | --- | --- |
+| `verified` | 0 | A listed key signed that every check this pull request needs passed on exactly the head's tree |
+| `none` | 0 | GitHub has no `refs/attest/<head>` |
+| `ineligible` | 0 | A release's pull request (`--release-prefix`, `release/`), or one that changes what the checks are (`.github/`, `ci/`, `scripts/ci/`, `ci-verdict.toml`, `deny.toml`, the gate, the list of signers) or how they are built (root `Cargo.toml` and `Cargo.lock`, `.cargo/`, `rust-toolchain`, `rust-toolchain.toml`) |
+| `rejected` | 1 | The signer isn't listed at the base, the signature is wrong, it is for another tree, a check failed or a needed one didn't run |
+
+Exit code 0 is not a pass: skip a check only on `attest=verified`. What a pull request needs is what its gate says:
+`<gate> --plan`, with the base in `$PREPUSH_BASE`, prints a check a line (`--gate`, `scripts/prepush.sh` by default). A
+gate that fails, or an API that doesn't answer, is exit code 2, never "nothing needed" or "not attested".
+
+`check` runs the gate of the checkout, which must be at the head, with the base in its history: `fetch-depth: 0`. The
+gate's own helpers have to be in the paths above, or a pull request could change what it plans. Don't run it for a pull
+request from a fork. A holder of a listed key can sign without running anything, and the tree is the head's, not the
+merge's.
 
 ## Exit codes
 
 | Code | Meaning |
 | --- | --- |
 | 0 | Decided, or the versions agree; also `refuse`, `wait` and `only=false` |
-| 1 | `check`: the versions disagree; `changelog check` or `cut`: a fragment or the changelog is refused |
+| 1 | `check`: the versions disagree; `changelog check` or `cut`: a fragment or the changelog is refused; `attest check`: the attestation is rejected |
 | 2 | Can't decide: a tag that isn't the version, a version that went down, with `--untagged` one below a version that is out, an earlier `Cargo.toml` that can't be read (unless the version now is already tagged), no merge base for `pr`, a `--build-path` that matches nothing, a shallow clone, a `--changelog` with no entry for the version or that can't be read, a `check` with nothing to compare, a commit list or a fact for `lock` that is missing or isn't right, a version at C that can't be read, a `bump` that can't be written, a `--binary-json` copy that can't be read, no `CHANGELOG.md` for `changelog cut` or `section`, neither `changelog.d/` nor `CHANGELOG.md` for `changelog check`, a fact `gather` reads from the API that can't be read or isn't right, a bump pull request `bump --open-pr` can't commit or open, a crates.io index lookup or cargo command `publish` runs that fails, a checksum, archive or name that `brew` misses or refuses, a `--tag-format` that is refused, tags that are there with none in `--tag-format`, a version's tag that is missing while `X.Y.Z` or `vX.Y.Z` names the version, with `--per-crate` [any crate](#a-decision-for-every-crate) that can't be decided |
 
 A push needs every tag, or a version that is already out would look new. `release-plan` refuses a shallow clone;
