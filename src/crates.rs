@@ -296,7 +296,8 @@ pub struct CrateDecision {
 /// `untagged` that is an error only when the root's version has its tag: otherwise the root's release is still to come.
 ///
 /// With `untagged`, a crate that follows the root and has a tag of its own for the version, from before it followed, is
-/// out already. It isn't released again with the root, and its decision names that tag.
+/// out already. It isn't released again with the root, and its decision names that tag. One that would be released below
+/// the highest version among its own tags is an error.
 pub fn decide_all(
     packages: &[Package],
     previous: &Previous,
@@ -352,6 +353,13 @@ pub fn decide_all(
         {
             let why = format!("it went from {before} to the root's version, {version}, which stayed the same: raise the root's too");
             return Err(at(Error(why)));
+        }
+        // The root's newest tag says nothing about what the crate released before it followed the root.
+        if untagged && package.publish && !package.own_version && tagged == Some(false) {
+            let own = crate_format.of(name).map_err(at)?;
+            if let Some(newest) = highest(&own, &mut names.iter().copied()).filter(|newest| newest > version) {
+                return Err(at(Error(format!("{version} has no tag, but {} is already out", own.name(&newest)))));
+            }
         }
         let policy = if !untagged || !package.publish {
             Policy::Raised
@@ -900,6 +908,25 @@ mod tests {
         for other in ["a-v1.0.0", "b-v2.0.0"] {
             assert_eq!(decided("2.0.0", &["v1.9.0", other], None), Ok(vec![goes_out.clone(), goes_out.clone()]), "{other}");
         }
+    }
+
+    #[test]
+    fn untagged_refuses_a_follower_below_its_own_highest_tag() {
+        let decided = |tags: &[&str], pull: Option<&PullRequest>| {
+            let packages = [package("a", "2.0.0", false, true), package("f", "2.0.0", false, true)];
+            let before = Previous { root: Some(v("2.0.0")), crates: vec![Some(v("2.0.0")); 2] };
+            let tags: Vec<_> = tags.iter().map(|t| (*t).to_owned()).collect();
+            let all = decide_all(&packages, &before, &tags, &TagFormat::default(), &CrateTagFormat::default(), pull, true);
+            all.map(|all| all.iter().map(|c| c.decision.mode).collect::<Vec<_>>()).map_err(|e| e.to_string())
+        };
+        // The push that lowered it failed, and this is a later one.
+        let below = "a (crates/a/Cargo.toml): 2.0.0 has no tag, but a-v2.1.0 is already out";
+        assert_eq!(decided(&["v1.9.0", "a-v1.0.0", "a-v2.1.0"], None).unwrap_err(), below);
+        let pull = PullRequest { release: false, build_change: None };
+        assert_eq!(decided(&["v1.9.0", "a-v2.1.0"], Some(&pull)).unwrap_err(), below);
+        assert_eq!(decided(&["v1.9.0", "a-v1.0.0"], None), Ok(vec![Mode::Release; 2]), "it was below the root's");
+        assert_eq!(decided(&["v2.0.0", "a-v2.1.0"], None), Ok(vec![Mode::Skip; 2]), "nothing is released");
+        assert_eq!(decided(&["v1.9.0", "a-v2.0.0", "a-v2.1.0"], None), Ok(vec![Mode::Skip, Mode::Release]), "it is out");
     }
 
     /// The mode of each crate, for a pushed tag.

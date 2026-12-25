@@ -134,10 +134,12 @@ The rules of the table above hold for each crate, and these:
 - On a release branch, only crates whose version changed are rehearsed for the branch's name. A changed `--build-path`
   rehearses every crate that can be published.
 - A pushed tag releases the crate whose tag it is, or for the root's tag every crate that follows the root, and skips the
-  others. A tag that is no crate's, or that isn't the crate's version, is an error.
+  others. A tag that is no crate's, or that isn't the crate's version, is an error. The other tags aren't read, so the
+  root's tag also releases a crate that is out at that version under a tag of its own.
 - `manual` rehearses every crate that can be published.
 - `--untagged` releases every crate whose version has no tag, also one that was never meant to go out: give that
-  `publish = false`. A crate's version below the highest one among its own tags is an error. A crate that starts to
+  `publish = false`. A version without a tag below the highest one among the crate's own tags is an error, also for a
+  crate that follows the root now. A crate that starts to
   follow the root goes out with the root's version as long as that has no tag, unless the crate has a tag of its own for
   that version: then it is out already, and is skipped. The other way round the tags can't tell: before a crate that
   followed the root gets a version of its own, tag the version it is out at in the crate format, or it is released again.
