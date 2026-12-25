@@ -11,8 +11,8 @@ use clap::{Parser, Subcommand};
 use semver::Version;
 
 use release_plan::{
-    Changelog, CrateTagFormat, Event, Policy, TagFormat, advance, apicommit, binstall, brew, bump, crates, decide_with, desktop, fragments,
-    gather, init, license, lock, manifest, members, notes, package, pick, preflight, publish, release, scope,
+    Changelog, CrateTagFormat, Event, Policy, TagFormat, advance, apicommit, attest, binstall, brew, bump, crates, decide_with, desktop,
+    fragments, gather, init, license, lock, manifest, members, notes, package, pick, preflight, publish, release, scope,
 };
 
 #[derive(Parser)]
@@ -436,6 +436,66 @@ enum Cmd {
         #[arg(long, value_name = "PATH")]
         changelog: Option<PathBuf>,
     },
+    /// Pre-push attestations: sign what the pre-push gate checked, and verify it for a pull request.
+    Attest {
+        #[command(subcommand)]
+        action: AttestCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum AttestCmd {
+    /// Write a new signing key, and print the line that lists it in `ci/attest-signers.txt`, but for the name.
+    Keygen {
+        /// The file to write, readable only by its owner. One that is there is never replaced.
+        #[arg(value_name = "PATH")]
+        key_file: PathBuf,
+    },
+    /// Sign what the gate checked on a commit, and print the attestation.
+    Sign {
+        /// The signing key, from `keygen`.
+        #[arg(long, value_name = "PATH")]
+        key_file: PathBuf,
+        /// The checks that ran, `fmt,clippy,test`.
+        #[arg(long, value_name = "NAMES")]
+        checks: String,
+        /// Whether they all passed.
+        #[arg(long, value_parser = ["pass", "fail"])]
+        result: String,
+        /// The commit they ran on.
+        #[arg(long, default_value = "HEAD")]
+        commit: String,
+    },
+    /// Whether a pull request's head has an attestation that holds: `attest=verified`, `none` or `ineligible`, or
+    /// `rejected` with exit code 1. Not for a pull request from a fork: it runs the gate's `--plan` in the checkout.
+    Check(AttestCheckArgs),
+}
+
+/// `attest check`'s flags.
+#[derive(clap::Args)]
+struct AttestCheckArgs {
+    /// The pull request's base commit: its list of signers is the one that counts.
+    #[arg(long)]
+    base: String,
+    /// The pull request's head commit, which must be the one checked out.
+    #[arg(long)]
+    head: String,
+    /// The pull request's branch.
+    #[arg(long)]
+    branch: String,
+    /// A branch that starts with this is a release's, and gets every check.
+    #[arg(long, default_value = "release/")]
+    release_prefix: String,
+    /// The repository; `$GITHUB_REPOSITORY`, else `origin`.
+    #[arg(long)]
+    repo: Option<String>,
+    /// The pre-push gate, from the top of the repository: `<gate> --plan`, with the base in `$PREPUSH_BASE`, prints
+    /// the checks this pull request needs, one a line.
+    #[arg(long, value_name = "PATH", default_value = "scripts/prepush.sh")]
+    gate: String,
+    /// The list of who may sign, from the top of the repository: `<public key> <name>` a line.
+    #[arg(long, value_name = "PATH", default_value = "ci/attest-signers.txt")]
+    signers: String,
 }
 
 #[derive(Subcommand)]
@@ -691,6 +751,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Notes { tag, rev, install, changelog, tag_format } => {
             render_notes(root, &tag, rev.as_deref(), install.as_deref(), changelog.as_deref(), &tag_format.format)
         }
+        Cmd::Attest { action } => run_attest(root, action),
         Cmd::Package(args) => run_package(root, &args),
         Cmd::Smoke(args) => run_smoke(root, &args),
         Cmd::Push { before, tag_format, per_crate, .. } if per_crate.per_crate => {
@@ -745,6 +806,7 @@ fn release_event(root: &Path, command: Cmd) -> anyhow::Result<ExitCode> {
         | Cmd::Preflight { .. }
         | Cmd::Binstall { .. }
         | Cmd::Notes { .. }
+        | Cmd::Attest { .. }
         | Cmd::Package(_)
         | Cmd::Smoke(_)
         | Cmd::Init { .. }
@@ -1973,6 +2035,114 @@ fn run_tool(command: &mut Command, what: &str) -> anyhow::Result<()> {
     eprint!("{}", String::from_utf8_lossy(&out.stderr));
     ensure!(out.status.success(), "{what} failed with {}", out.status);
     Ok(())
+}
+
+/// `attest`: a key, a signature, or whether a pull request's head has one that holds.
+fn run_attest(root: &Path, action: AttestCmd) -> anyhow::Result<ExitCode> {
+    match action {
+        AttestCmd::Keygen { key_file } => {
+            let key = attest::generate()?;
+            let public = attest::public_key(&key)?;
+            write_private(&key_file, &key).with_context(|| format!("write {}", key_file.display()))?;
+            println!("{public}");
+            eprintln!("wrote {}; to sign for a repository, list `{public} <your name>` in its signers", key_file.display());
+        }
+        AttestCmd::Sign { key_file, checks, result, commit } => {
+            let key = std::fs::read(&key_file).with_context(|| format!("read {}", key_file.display()))?;
+            let checks = attest::parse_checks(&checks).context("--checks")?;
+            let entries = tree_of(root, &commit)?;
+            let (tree, tools) = (attest::tree_key(&entries), attest::tools_hash(&entries));
+            let statement = attest::Statement { key: tree, checks, tools, pass: result == "pass" };
+            print!("{}", attest::sign(&key, statement).with_context(|| key_file.display().to_string())?);
+        }
+        AttestCmd::Check(args) => return check_attestation(root, &args),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Writes a new file that only its owner can read; one that is there stays.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(bytes)
+}
+
+/// Every entry of a commit's tree. A path that isn't UTF-8 is an error: read lossily, two trees could look the same.
+fn tree_of(root: &Path, commit: &str) -> anyhow::Result<Vec<attest::Entry>> {
+    let listed = git_bytes(root, &["ls-tree", "-r", "-z", "--full-tree", "--end-of-options", commit])?;
+    Ok(attest::parse_tree(&String::from_utf8(listed).with_context(|| format!("a path in {commit} isn't UTF-8"))?)?)
+}
+
+/// `attest check`: the answer and its reason, and exit code 1 only for an attestation that doesn't hold.
+fn check_attestation(root: &Path, args: &AttestCheckArgs) -> anyhow::Result<ExitCode> {
+    let below = git(root, &["rev-parse", "--show-prefix"])?;
+    ensure!(below.trim_end_matches('\n').is_empty(), "`attest check` needs the top of the repository as --root");
+    // Written another way, a change to one of them wouldn't be noticed.
+    for path in [&args.gate, &args.signers] {
+        let plain = path.split('/').all(|part| !matches!(part, "" | "." | ".."));
+        ensure!(plain, "`{path}` isn't a plain path from the top of the repository");
+    }
+    let commit = |rev: &str| -> anyhow::Result<String> {
+        ensure_commit(root, rev)?;
+        Ok(git(root, &["rev-parse", "--verify", "--end-of-options", &format!("{rev}^{{commit}}")])?.trim().to_owned())
+    };
+    let (base, head) = (commit(&args.base)?, commit(&args.head)?);
+    // The gate plans for what is checked out.
+    ensure!(commit("HEAD")? == head, "--head {head} isn't what is checked out");
+    let answer = |attest: &str, why: &str| {
+        println!("attest={attest}\nwhy={}", why.replace(['\r', '\n'], " "));
+        Ok(ExitCode::from(u8::from(attest == "rejected")))
+    };
+    if args.branch.starts_with(&args.release_prefix) {
+        return answer("ineligible", "a release's pull request gets every check");
+    }
+    // A moved file is listed at its old path too.
+    let range = format!("{base}...{head}");
+    let changed = git(root, &["diff", "--name-only", "--no-renames", "--no-relative", "-z", "--end-of-options", &range, "--"])?;
+    if let Some(why) = attest::ineligible(changed.split_terminator('\0'), &[&args.gate, &args.signers]) {
+        return answer("ineligible", &why);
+    }
+    let slug = match &args.repo {
+        Some(slug) => gather::slug(slug).context("--repo")?,
+        None => repo_slug(root)?,
+    };
+    let refs = gh(root, &["api", &format!("repos/{slug}/git/matching-refs/attest/{head}")]).context("read the attestation's ref")?;
+    let Some(found) = gather::find_ref(&refs, &format!("refs/attest/{head}")).context("read the attestation's ref")? else {
+        return answer("none", &format!("there is no refs/attest/{head}"));
+    };
+    let path = format!("repos/{slug}/contents/attestation?ref={}", found.sha);
+    let text = gh(root, &["api", "-H", "Accept: application/vnd.github.raw", &path]).context("read the attestation")?;
+    // The base's list, so that a pull request can't add its own key.
+    let Some(signers) = text_at(root, &base, &args.signers)? else {
+        return answer("rejected", &format!("the base has no {}", args.signers));
+    };
+    let signers: attest::Signers = signers.parse().with_context(|| format!("{} at the base", args.signers))?;
+    let required = gate_plan(root, &args.gate, &base)?;
+    let entries = tree_of(root, &head)?;
+    let verified = text.parse::<attest::Attestation>().and_then(|attestation| {
+        let name = attest::verify(&attestation, &entries, &signers, &required)?;
+        Ok(format!("{name} signed {}; required: {}", attestation.statement.checks.join(","), required.join(",")))
+    });
+    match verified {
+        Ok(why) => answer("verified", &why),
+        Err(e) => answer("rejected", &e.to_string()),
+    }
+}
+
+/// The checks the gate plans for what changed since `base`. A gate that fails is an error, never a plan without checks.
+fn gate_plan(root: &Path, gate: &str, base: &str) -> anyhow::Result<Vec<String>> {
+    let program = root.canonicalize().with_context(|| format!("find {}", root.display()))?.join(gate);
+    let out = Command::new(program).arg("--plan").env("PREPUSH_BASE", base).current_dir(root).output();
+    let out = out.with_context(|| format!("start {gate}"))?;
+    ensure!(out.status.success(), "{gate} --plan failed with {}: {}", out.status, String::from_utf8_lossy(&out.stderr).trim());
+    let plan = String::from_utf8(out.stdout).with_context(|| format!("{gate} --plan: not UTF-8"))?;
+    let plan: Vec<&str> = plan.lines().collect();
+    if plan.is_empty() {
+        return Ok(Vec::new());
+    }
+    attest::parse_checks(&plan.join(",")).with_context(|| format!("{gate} --plan"))
 }
 
 /// `package`, for a command line tool or a desktop app.

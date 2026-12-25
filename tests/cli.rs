@@ -1333,6 +1333,8 @@ fn fake_gh(root: &Path) -> PathBuf {
         *git/ref/heads/*) show ref.json ;;\n\
         *git/commits/*) show commit.json ;;\n\
         *matching-refs/heads/release-in-progress*) show refs-lock.json ;;\n\
+        *matching-refs/attest/*) show refs-attest.json ;;\n\
+        *contents/attestation*) show attestation ;;\n\
         *matching-refs/tags) show refs-all-tags.json ;;\n\
         *matching-refs/tags/v1.0.0*) show refs-tag.json ;;\n\
         *matching-refs/tags/*) show refs-tags.json ;;\n\
@@ -2697,6 +2699,7 @@ fn the_commands_are_listed() {
         "package",
         "smoke",
         "notes",
+        "attest",
         "help",
     ];
     assert_eq!(commands(&["--help"]), top);
@@ -2706,6 +2709,207 @@ fn the_commands_are_listed() {
     );
     assert_eq!(commands(&["changelog", "--help"]), ["check", "cut", "section", "need", "help"]);
     assert_eq!(commands(&["gather", "--help"]), ["lock", "pick", "tag", "help"]);
+    assert_eq!(commands(&["attest", "--help"]), ["keygen", "sign", "check", "help"]);
+}
+
+/// A repository with a gate and a list of signers on its base, a pull request that changed `src.rs` checked out, and
+/// a key outside it.
+#[cfg(unix)]
+struct Attested {
+    root: PathBuf,
+    path: PathBuf,
+    key: String,
+    base: String,
+}
+
+#[cfg(unix)]
+impl Attested {
+    /// The gate plans `fmt` and `test`, once it has seen the base.
+    fn new(name: &str) -> Self {
+        let root = repo(name);
+        let path = PathBuf::from(format!("{}:/usr/bin:/bin", fake_gh(&root).display()));
+        let key = root.with_file_name(format!("{name}.pk8"));
+        let _ = std::fs::remove_file(&key);
+        let key = key.to_str().expect("UTF-8").to_owned();
+        let (code, public) = release_plan(&root, &["attest", "keygen", &key]);
+        assert_eq!((code, public.trim().len()), (Some(0), 64), "{public}");
+        std::fs::create_dir_all(root.join("ci")).expect("mkdir");
+        write(&root, "ci/attest-signers.txt", &format!("# who may sign\n{} Ada\n", public.trim()));
+        let this = Self { root, path, key, base: String::new() };
+        this.gate("git diff --quiet \"$PREPUSH_BASE\" -- src.rs || printf 'fmt\\ntest\\n'");
+        this.commit("base");
+        let this = Self { base: head(&this.root, "HEAD"), ..this };
+        write(&this.root, "src.rs", "fn a() {}\n");
+        this.commit("change");
+        this
+    }
+
+    fn gate(&self, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(self.root.join("scripts")).expect("mkdir");
+        let gate = self.root.join("scripts/prepush.sh");
+        std::fs::write(&gate, format!("#!/bin/sh\n[ \"$1\" = --plan ] || exit 9\n{body}\n")).expect("write");
+        std::fs::set_permissions(&gate, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    fn commit(&self, message: &str) {
+        git(&self.root, &["add", "-A"]);
+        git(&self.root, &["commit", "-qm", message]);
+    }
+
+    /// Signs HEAD, and has the API answer with that for it.
+    fn publish(&self, checks: &str, result: &str) {
+        let args = ["attest", "sign", "--key-file", &self.key, "--checks", checks, "--result", result];
+        let (code, text, err) = release_plan_err(&self.root, &args);
+        assert_eq!(code, Some(0), "{err}");
+        self.answer("attestation", &text);
+        self.name_ref();
+    }
+
+    fn name_ref(&self) {
+        let (head, stored) = (head(&self.root, "HEAD"), "c".repeat(40));
+        let refs = format!(r#"[{{"ref":"refs/attest/{head}","object":{{"sha":"{stored}","type":"commit"}}}}]"#);
+        self.answer("refs-attest.json", &refs);
+    }
+
+    fn answer(&self, fixture: &str, text: &str) {
+        std::fs::write(self.root.join("fake-gh").join(fixture), text).expect("write fixture");
+    }
+
+    fn check(&self, more: &[&str]) -> (Option<i32>, String, String) {
+        let args = ["attest", "check", "--repo", "o/r", "--base", &self.base, "--head", "HEAD"];
+        let branch: &[&str] = if more.contains(&"--branch") { &[] } else { &["--branch", "fix"] };
+        release_plan_with_path(&self.root, &[&args, branch, more].concat(), &self.path, &[])
+    }
+
+    /// The answer, for one that is given.
+    fn says(&self, code: i32, want: &str) {
+        let (got, out, err) = self.check(&[]);
+        assert_eq!((got, out.as_str()), (Some(code), want), "{err}");
+    }
+
+    /// No answer: nothing on stdout, and `why` on stderr.
+    fn cannot_say(&self, more: &[&str], why: &str) {
+        let (code, out, err) = self.check(more);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+        assert!(err.contains(why), "{err}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn attest_check_verifies_what_the_gate_signed_for_the_head() {
+    let pr = Attested::new("attest-verify");
+    pr.answer("refs-attest.json", "[]");
+    pr.says(0, &format!("attest=none\nwhy=there is no refs/attest/{}\n", head(&pr.root, "HEAD")));
+    pr.publish("fmt,clippy,test", "pass");
+    pr.says(0, "attest=verified\nwhy=Ada signed fmt,clippy,test; required: fmt,test\n");
+    let calls = std::fs::read_to_string(pr.root.join("fake-gh/calls.log")).expect("calls");
+    assert!(calls.contains(&format!("repos/o/r/contents/attestation?ref={}", "c".repeat(40))), "{calls}");
+
+    pr.publish("fmt,clippy", "pass");
+    pr.says(1, "attest=rejected\nwhy=required checks didn't run: test\n");
+    pr.publish("fmt,test", "fail");
+    pr.says(1, "attest=rejected\nwhy=a check failed when it was signed\n");
+    // Signed for the commit before, and stored under this one.
+    pr.publish("fmt,test", "pass");
+    write(&pr.root, "src.rs", "fn b() {}\n");
+    pr.commit("another change");
+    pr.name_ref();
+    pr.says(1, "attest=rejected\nwhy=it was signed for another tree\n");
+    pr.answer("attestation", "garbage\n");
+    pr.says(1, "attest=rejected\nwhy=the attestation isn't the 7 lines of `attest v1`\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn attest_check_reads_who_may_sign_from_the_base() {
+    let mut pr = Attested::new("attest-signers");
+    pr.publish("fmt,test", "pass");
+    let signed = head(&pr.root, "HEAD");
+    // A base without this key, or without any list: the head's own list has it, and doesn't count.
+    git(&pr.root, &["checkout", "-q", "--detach", &pr.base]);
+    write(&pr.root, "ci/attest-signers.txt", "# none yet\n");
+    pr.commit("no signers");
+    let empty = head(&pr.root, "HEAD");
+    git(&pr.root, &["rm", "-q", "ci/attest-signers.txt"]);
+    pr.commit("no list");
+    let without = head(&pr.root, "HEAD");
+    git(&pr.root, &["checkout", "-q", "--detach", &signed]);
+    pr.base = empty;
+    let (code, out, err) = pr.check(&[]);
+    assert_eq!(code, Some(1), "{out}{err}");
+    assert!(out.starts_with("attest=rejected\nwhy=the signer ") && out.ends_with(" isn't listed\n"), "{out}");
+    pr.base = without;
+    pr.says(1, "attest=rejected\nwhy=the base has no ci/attest-signers.txt\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn attest_check_gives_no_pass_to_a_change_of_what_a_green_means() {
+    let pr = Attested::new("attest-eligible");
+    pr.publish("fmt,test", "pass");
+    let (code, out, _) = pr.check(&["--branch", "release/v1.2.0"]);
+    assert_eq!((code, out.as_str()), (Some(0), "attest=ineligible\nwhy=a release's pull request gets every check\n"));
+    // A file moved away from a listed path, with a name that git would quote.
+    let moved = "ci/\u{e9}.txt";
+    write(&pr.root, moved, "pins\n");
+    pr.commit("before");
+    let pr = Attested { base: head(&pr.root, "HEAD"), ..pr };
+    git(&pr.root, &["mv", moved, "docs.txt"]);
+    pr.commit("after");
+    pr.says(0, &format!("attest=ineligible\nwhy=it changes {moved} (what the checks are)\n"));
+    // The gate and the list of signers count wherever they are.
+    let pr = Attested { base: head(&pr.root, "HEAD"), ..pr };
+    write(&pr.root, "gate.sh", "true\n");
+    pr.commit("gate");
+    let ineligible = "attest=ineligible\nwhy=it changes gate.sh (what the checks are)\n";
+    for flag in ["--gate", "--signers"] {
+        assert_eq!(pr.check(&[flag, "gate.sh"]).1, ineligible, "{flag}");
+        pr.cannot_say(&[flag, "./gate.sh"], "isn't a plain path");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn attest_check_never_takes_a_failure_for_an_answer() {
+    let pr = Attested::new("attest-fails");
+    // The API doesn't answer: that isn't \"not attested\".
+    pr.cannot_say(&[], "read the attestation's ref");
+    pr.name_ref();
+    pr.cannot_say(&[], "read the attestation");
+    pr.publish("fmt,test", "pass");
+    let without_commit = Attested { base: "no-such-commit".into(), root: pr.root.clone(), path: pr.path.clone(), key: String::new() };
+    without_commit.cannot_say(&[], "no commit `no-such-commit` here");
+    // A gate that fails requires nothing on stdout, and that isn't a pass. Neither is a plan that isn't names.
+    pr.gate("echo broken >&2; exit 3");
+    pr.cannot_say(&[], "scripts/prepush.sh --plan failed");
+    pr.gate("echo 'Not A Check'");
+    pr.cannot_say(&[], "isn't a check's name");
+    // What the gate would plan for is another commit.
+    git(&pr.root, &["checkout", "-q", "--force", "--detach", "HEAD^"]);
+    let args = ["attest", "check", "--repo", "o/r", "--base", &pr.base, "--branch", "fix", "--head", "HEAD@{1}"];
+    let (code, out, err) = release_plan_with_path(&pr.root, &args, &pr.path, &[]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("isn't what is checked out"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn attest_keygen_writes_a_private_key_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let pr = Attested::new("attest-keygen");
+    let key = std::fs::read(&pr.key).expect("key");
+    assert_eq!(std::fs::metadata(&pr.key).expect("key").permissions().mode() & 0o777, 0o600);
+    assert_eq!(release_plan(&pr.root, &["attest", "keygen", &pr.key]), (Some(2), String::new()));
+    assert_eq!(std::fs::read(&pr.key).expect("key"), key, "an existing key stays");
+    let sign = |file: &str, checks: &str, commit: &str| {
+        release_plan(&pr.root, &["attest", "sign", "--key-file", file, "--result", "pass", "--checks", checks, "--commit", commit]).0
+    };
+    assert_eq!(sign(&pr.key, "fmt", "HEAD"), Some(0));
+    for (file, checks, commit) in [("Cargo.toml", "fmt", "HEAD"), (&pr.key, "", "HEAD"), (&pr.key, "fmt", "no-such-commit")] {
+        assert_eq!(sign(file, checks, commit), Some(2), "{file} {checks} {commit}");
+    }
 }
 
 /// Two commits, 1.0.0 then 1.1.0, each tagged with the names given (none for an empty list).

@@ -14,8 +14,8 @@
 //!
 //! [`fragments`] checks the changelog fragments in `changelog.d/` and folds them into `CHANGELOG.md` at a release.
 //! With the `cli` feature, `gather` reads the facts `lock` and `pick` take out of the GitHub API's answers,
-//! `apicommit` builds the commit and pull request `bump --open-pr` makes through that API, and `publish` decides
-//! which workspace crates are pending on crates.io.
+//! `apicommit` builds the commit and pull request `bump --open-pr` makes through that API, `publish` decides
+//! which workspace crates are pending on crates.io, and `attest` signs and verifies what a pre-push gate checked.
 //!
 //! [`decide()`] is about one version, the root manifest's, and [`members`] names the workspace members whose versions
 //! are their own. [`crates`] decides for every crate of a workspace.
@@ -49,6 +49,8 @@
 pub mod advance;
 #[cfg(feature = "cli")]
 pub mod apicommit;
+#[cfg(feature = "cli")]
+pub mod attest;
 #[cfg(feature = "cli")]
 pub mod binstall;
 #[cfg(feature = "cli")]
