@@ -232,7 +232,7 @@ did, and passes when no shipped code changed, a fragment that is in the checkout
 touched), the `no-changelog` label is on, the author is Dependabot, or the body has a `No changelog: <reason>` line:
 
 ```bash
-git diff --name-only --no-renames HEAD^1 HEAD | release-plan changelog need \
+git diff --name-only --no-renames --ignore-submodules=none HEAD^1 HEAD | release-plan changelog need \
   --shipped crates/ --shipped apps/ --not-shipped 'crates/my-tool-testkit/*' \
   --labels "$LABELS" --author "$AUTHOR" --body "$PR_BODY"   # exit 1, naming the shipped paths, when an entry is owed
 ```

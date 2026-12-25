@@ -244,6 +244,20 @@ fn a_build_path_is_a_whole_file_or_a_directory() {
     assert_eq!(pr(&["ci/", "Cargo.toml"]), decided("skip"), "a directory, unchanged");
 }
 
+/// The rehearsal was skipped, as if nothing below the build path had changed.
+#[test]
+fn regression_138_a_build_path_covers_a_submodule_that_git_is_told_to_ignore() {
+    let root = repo("build-path-submodule");
+    std::fs::write(root.join(".gitmodules"), ignored_submodule("ci/dep")).expect("write");
+    git(&root, &["add", ".gitmodules"]);
+    move_submodule(&root, "ci/dep", "1");
+    move_submodule(&root, "ci/dep", "2");
+    for path in ["ci/", "ci/dep"] {
+        let (code, out) = release_plan(&root, &["pr", "--branch", "fix", "--base", "HEAD^", "--build-path", path]);
+        assert_eq!((code, out.lines().next()), (Some(0), Some("mode=dry-run")), "{path}");
+    }
+}
+
 #[test]
 fn a_pull_request_that_raises_the_version_rehearses_whatever_its_branch() {
     let root = repo("pr-raised");
@@ -919,6 +933,51 @@ fn scope_refuses_a_symlink_and_a_mode_change() {
     git(&root, &["commit", "-qm", "mode"]);
     let (code, out) = release_plan(&root, &["scope", "--base", "HEAD^", "--head", "HEAD"]);
     assert_eq!((code, out.as_str()), (Some(0), "only=false\nwhy=README.md: its mode changes, 100644 to 100755\n"));
+}
+
+/// Commits `path` as a submodule at a commit of `digit`s that isn't here; git needs none of it to compare two commits.
+fn move_submodule(root: &Path, path: &str, digit: &str) {
+    git(root, &["update-index", "--add", "--cacheinfo", &format!("160000,{},{path}", digit.repeat(40))]);
+    git(root, &["commit", "-qm", "move the submodule"]);
+}
+
+/// `.gitmodules` telling git to leave the submodule at `path` out of a diff.
+fn ignored_submodule(path: &str) -> String {
+    format!("[submodule \"dep\"]\n\tpath = {path}\n\turl = https://example.invalid/dep.git\n\tignore = all\n")
+}
+
+/// A pull request could move a submodule to any commit and pass as a bump, once git was told to ignore it.
+#[test]
+fn regression_138_scope_sees_a_submodule_that_git_is_told_to_ignore() {
+    let root = tool("scope-submodule", "0.4.0", "0.3.0");
+    let scope = || release_plan(&root, &["scope", "--base", "HEAD^", "--head", "HEAD"]);
+    let moved = (Some(0), "only=false\nwhy=dep: mode 160000 isn't a file's\n".to_owned());
+    move_submodule(&root, "dep", "1");
+    let bump = |released: &str| {
+        assert_eq!(release_plan(&root, &["bump", "--released", released]).0, Some(0));
+        git(&root, &["add", "Cargo.toml", "Cargo.lock", "README.md"]);
+    };
+    bump("0.4.0");
+    move_submodule(&root, "dep", "2");
+    assert_eq!(scope(), moved, "not ignored");
+
+    std::fs::write(root.join(".gitmodules"), ignored_submodule("dep")).expect("write");
+    git(&root, &["add", ".gitmodules"]);
+    git(&root, &["commit", "-qm", "ignore it"]);
+    bump("0.4.1");
+    move_submodule(&root, "dep", "3");
+    assert_eq!(scope(), moved, "ignored in .gitmodules");
+    bump("0.4.2");
+    git(&root, &["commit", "-qm", "bump"]);
+    assert_eq!(scope(), (Some(0), "only=true\nwhy=only versions move\n".into()), "a bump that leaves it where it is");
+
+    git(&root, &["rm", "-q", "--cached", ".gitmodules"]);
+    std::fs::remove_file(root.join(".gitmodules")).expect("remove");
+    git(&root, &["commit", "-qm", "no .gitmodules"]);
+    git(&root, &["config", "diff.ignoreSubmodules", "all"]);
+    bump("0.4.3");
+    move_submodule(&root, "dep", "4");
+    assert_eq!(scope(), moved, "ignored in git's configuration");
 }
 
 /// It judged the top's files whatever `--root` was, and blamed `Cargo.lock` for a pure bump of the package below.
@@ -2970,6 +3029,12 @@ fn attest_check_gives_no_pass_to_a_change_of_what_a_green_means() {
         assert_eq!(pr.check(&[flag, "gate.sh"]).1, ineligible, "{flag}");
         pr.cannot_say(&[flag, "./gate.sh"], "isn't a plain path");
     }
+    // A submodule that git is told to leave out of a diff.
+    write(&pr.root, ".gitmodules", &ignored_submodule("ci/dep"));
+    pr.commit("ignore it");
+    let pr = Attested { base: head(&pr.root, "HEAD"), ..pr };
+    move_submodule(&pr.root, "ci/dep", "1");
+    pr.says(0, "attest=ineligible\nwhy=it changes ci/dep (what the checks are)\n");
 }
 
 #[cfg(unix)]
