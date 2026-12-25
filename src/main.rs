@@ -989,16 +989,11 @@ fn bump_write(root: &Path, released: &Version) -> anyhow::Result<Bumped> {
     };
     let mut files = vec![("Cargo.toml", text.clone(), bump::manifest(&text, &next).context("Cargo.toml")?)];
     if let Some(lock) = lock {
-        let new = match &name {
-            Some(_) => {
-                let mut listed = 0;
-                let dirs = |dir: &str| directories(&root.join(dir), &mut listed);
-                let shared = members::sharing(&text, |path| read_if_there(&root.join(path)), dirs)
-                    .context("can't tell which workspace members share the version")?;
-                bump::shared_lockfile(&lock, &shared, &next).context("Cargo.lock")?
-            }
-            None => bump::workspace_lockfile(&lock, &next).context("Cargo.lock")?,
-        };
+        let mut listed = 0;
+        let dirs = |dir: &str| directories(&root.join(dir), &mut listed);
+        let shared = members::sharing(&text, |path| read_if_there(&root.join(path)), dirs)
+            .context("can't tell which workspace members share the version")?;
+        let new = bump::shared_lockfile(&lock, &shared, &next).context("Cargo.lock")?;
         files.push(("Cargo.lock", lock, new));
     }
     if let Some(readme) = read_if_there(&root.join("README.md"))? {
@@ -2792,23 +2787,22 @@ fn only_versions(root: &Path, base: &str, head: &str, binary_json: Option<&str>)
     let manifest = git(root, &["show", "--end-of-options", &format!("{head}:Cargo.toml")]).unwrap_or_default();
     let name = manifest::name(&manifest).ok().flatten();
     let binary_json = binary_json.as_deref();
-    let why = not_text.or_else(|| match &name {
-        Some(name) => why_not_package(root, head, &manifest, name, &mut changes, binary_json)
-            .unwrap_or_else(|e| Some(format!("can't tell which crates share the version: {e:#}"))),
-        None => scope::why_not(&changes, None, binary_json),
+    let why = not_text.or_else(|| {
+        why_not_bump(root, head, &manifest, name.as_deref(), &mut changes, binary_json)
+            .unwrap_or_else(|e| Some(format!("can't tell which crates share the version: {e:#}")))
     });
     println!("only={}", why.is_none());
     println!("why={}", why.as_deref().unwrap_or("only versions move").replace(['\r', '\n'], " "));
     Ok(ExitCode::SUCCESS)
 }
 
-/// Why `changes` aren't only a bump of the root package `name`, whose manifest at `head` is `manifest`, with the
-/// workspace's crates that share its version.
-fn why_not_package(
+/// Why `changes` aren't only a bump of the root package `name`, or without one of the virtual workspace, whose manifest at
+/// `head` is `manifest`, with the workspace's crates that share its version.
+fn why_not_bump(
     root: &Path,
     head: &str,
     manifest: &str,
-    name: &str,
+    name: Option<&str>,
     changes: &mut Vec<scope::Change>,
     binary_json: Option<&str>,
 ) -> anyhow::Result<Option<String>> {
@@ -2828,7 +2822,7 @@ fn why_not_package(
             new: lock,
         });
     } else if !has("Cargo.lock") {
-        return Ok(scope::why_not(changes, Some(name), binary_json));
+        return Ok(scope::why_not(changes, name, binary_json));
     }
     // A bump changes no member's manifest, so those at `head` say what they said before it.
     let dirs = |dir: &str| -> anyhow::Result<Vec<String>> {
@@ -2838,7 +2832,11 @@ fn why_not_package(
     };
     let shared = members::sharing(manifest, |path| text_at(root, head, path), dirs)?;
     let version = manifest::version(manifest)?;
-    Ok(scope::why_not_shared(changes, name, scope::Shared { names: &shared, version: &version }, binary_json))
+    let shared = scope::Shared { names: &shared, version: &version };
+    Ok(match name {
+        Some(name) => scope::why_not_shared(changes, name, shared, binary_json),
+        None => scope::why_not_virtual(changes, shared, binary_json),
+    })
 }
 
 /// The text of the file at `path`, from the top of the repository, in the commit `rev`; `None` when it isn't there.

@@ -8,7 +8,8 @@
 //!   file is read as TOML, every other key has to be equal, and the only lines that differ are those versions' own.
 //! - `Cargo.lock`: the version of the package's own entry (its name, no `source`) goes up to an X.Y.Z version, on its
 //!   own line; in a virtual workspace all its no-source entries go up together; every other entry and key is equal.
-//!   [`why_not_shared`] knows which crates share the root package's version, and wants exactly what a bump writes.
+//!   [`why_not_shared`] and [`why_not_virtual`] know which crates share the root's version, and want exactly what a bump
+//!   writes.
 //! - `README.md`: lines that differ only in the package's `name@X.Y.Z` pins (a virtual workspace's own crates' pins),
 //!   each going up.
 //! - `binary.json`: added or changed to exactly the copy the caller gives, such as the release tag's. Without one, any
@@ -55,8 +56,9 @@ struct Workspace {
 
 /// `None` if `changes` only move versions, else the first reason they don't. `name` is the package's: without it, a
 /// change to `Cargo.lock` or `README.md` is a bump only in a virtual workspace (recognized from the `Cargo.toml`
-/// change), whose own crates move together. `binary_json` is the text `binary.json` may be added or changed to, such
-/// as the release tag's copy: without it, a change to `binary.json` is not a bump.
+/// change), whose own crates move together; [`why_not_virtual`] also knows the members that don't. `binary_json` is the
+/// text `binary.json` may be added or changed to, such as the release tag's copy: without it, a change to `binary.json`
+/// is not a bump.
 pub fn why_not(changes: &[Change], name: Option<&str>, binary_json: Option<&str>) -> Option<String> {
     if changes.is_empty() {
         return Some("it changes nothing".into());
@@ -65,7 +67,7 @@ pub fn why_not(changes: &[Change], name: Option<&str>, binary_json: Option<&str>
     changes.iter().find_map(|c| why_not_one(c, name, None, workspace.as_ref(), binary_json))
 }
 
-/// The crates of a workspace whose root is a package that move with the root's version.
+/// The crates of a workspace that move with the root's version.
 #[derive(Clone, Copy, Debug)]
 pub struct Shared<'a> {
     /// Their names, as [`members::sharing`](crate::members::sharing) finds them.
@@ -82,6 +84,18 @@ pub fn why_not_shared(changes: &[Change], name: &str, shared: Shared<'_>, binary
         return Some("it changes nothing".into());
     }
     changes.iter().find_map(|c| why_not_one(c, Some(name), Some(shared), None, binary_json))
+}
+
+/// [`why_not`] for a virtual workspace, whose members may have versions of their own: `Cargo.toml` has to be exactly what
+/// [`bump::manifest()`] writes, and `Cargo.lock` what [`bump::shared_lockfile`] writes for the members that share the
+/// workspace's version. To have an unchanged `Cargo.lock` checked too, give it as a change with the same text before and
+/// after.
+pub fn why_not_virtual(changes: &[Change], shared: Shared<'_>, binary_json: Option<&str>) -> Option<String> {
+    if changes.is_empty() {
+        return Some("it changes nothing".into());
+    }
+    let workspace = workspace_context(changes);
+    changes.iter().find_map(|c| why_not_one(c, None, Some(shared), workspace.as_ref(), binary_json))
 }
 
 /// A virtual workspace bump has a `Cargo.toml` change with `[workspace]` and no root `[package].name`; its own
