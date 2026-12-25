@@ -367,6 +367,10 @@ version written out in its own manifest stays, even when the number is the root'
 and `cargo --locked` wants the two to agree. It reads every member's manifest to tell, and one that can't be read is an
 error.
 
+`bump` writes nothing and exits 2 when Cargo would refuse the result: a path dependency whose `version` the bump leaves
+behind (`b = { path = "../b", version = "=0.1.0" }` in a member, when `b` moves to 0.1.1) or moves away from a crate that
+stays, and a `Cargo.lock` in Cargo's first format, which writes `b`'s version where others depend on it too.
+
 With `--open-pr` it also makes the commit and pull request, through the git data API with `gh`:
 
 ```bash

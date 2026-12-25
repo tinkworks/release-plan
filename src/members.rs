@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use semver::Version;
+use semver::{Version, VersionReq};
 use toml::{Table, Value};
 
 use crate::{Error, manifest};
@@ -132,10 +132,10 @@ pub(crate) fn walk<E: From<Error>>(
         let member = manifest::parse(&text).map_err(|e| Error(format!("{path}/Cargo.toml: {e}")))?;
         for dep in path_dependencies(&member, workspace) {
             let dep = match dep {
-                PathDependency::Own(path) => normal(short(path)?, &dir),
+                PathDependency::Own(path, _) => normal(short(path)?, &dir),
                 // The same directory for every member that takes it: once is enough.
-                PathDependency::Shared(path) if shared.insert(path) => normal(short(path)?, &[]),
-                PathDependency::Shared(_) => continue,
+                PathDependency::Shared(path, _) if shared.insert(path) => normal(short(path)?, &[]),
+                PathDependency::Shared(..) => continue,
             };
             if dep.first().is_none_or(|first| first != "..") && !excluded(&dep) {
                 queue.push(dep, true)?;
@@ -329,6 +329,61 @@ pub fn sharing<E: From<Error>>(
     Ok(names.into_iter().collect())
 }
 
+/// The path dependencies that ask for a version their crate doesn't have, for which Cargo refuses the workspace whose
+/// root manifest is `root`: `crates/a/Cargo.toml wants b "=0.1.0", and b is 0.1.1` each, in order. A bump changes no
+/// member's manifest, and in the root's no pin but the workspace's own, so it can leave one behind, or move one whose
+/// crate stays. `read` and `dirs` are as in [`own_versions`]; without a `[workspace]` there are none.
+///
+/// # Errors
+///
+/// As [`own_versions`]; also a `version` that isn't a requirement, or a crate that takes a workspace's version that
+/// isn't there.
+pub fn unmet_pins<E: From<Error>>(
+    root: &str,
+    read: impl FnMut(&str) -> Result<Option<String>, E>,
+    dirs: impl FnMut(&str) -> Result<Vec<String>, E>,
+) -> Result<Vec<String>, E> {
+    let table = manifest::parse(root)?;
+    let Some(workspace) = table.get("workspace") else { return Ok(Vec::new()) };
+    let mut versions = BTreeMap::new();
+    let mut pins = BTreeSet::new();
+    walk(root, &table, workspace, read, dirs, |path, member| {
+        let dir = normal(path, &[]);
+        for dep in path_dependencies(member, workspace) {
+            let (file, to, wanted) = match dep {
+                PathDependency::Own(to, Some(wanted)) if path != "." => (format!("{path}/Cargo.toml"), normal(short(to)?, &dir), wanted),
+                PathDependency::Own(to, Some(wanted)) | PathDependency::Shared(to, Some(wanted)) => {
+                    ("Cargo.toml".into(), normal(short(to)?, &[]), wanted)
+                }
+                PathDependency::Own(_, None) | PathDependency::Shared(_, None) => continue,
+            };
+            pins.insert((file, to, wanted.to_owned()));
+        }
+        let Some((name, written)) = identity(member)? else { return Ok(()) };
+        let version = match written {
+            Written::Own(version) => version,
+            Written::Workspace => {
+                let version = workspace.get("package").and_then(|p| p.get("version")).and_then(Value::as_str);
+                manifest::parse_version(version.ok_or_else(|| Error("it takes the workspace's version, and there is none".into()))?)?
+            }
+            Written::Missing => Version::new(0, 0, 0),
+        };
+        versions.insert(dir, (name, version));
+        Ok(())
+    })?;
+    let mut unmet = Vec::new();
+    for (file, to, wanted) in pins {
+        // A path out of the workspace, or to a crate it excludes: no bump moves that.
+        let Some((name, version)) = versions.get(&to) else { continue };
+        let shown = wanted.escape_debug();
+        let req = VersionReq::parse(&wanted).map_err(|_| Error(format!("{file}: `{shown}`, for {name}, isn't a version requirement")))?;
+        if !req.matches(version) {
+            unmet.push(format!("{file} wants {name} \"{shown}\", and {name} is {version}"));
+        }
+    }
+    Ok(unmet)
+}
+
 /// `package.name` and `package.version`, when the version is written out here rather than taken from the workspace.
 /// A package without one is 0.0.0 and can't be published, so it has none of its own.
 fn own_version(member: &Table) -> Result<Option<(String, Version)>, Error> {
@@ -347,12 +402,17 @@ fn publishes(member: &Table) -> bool {
     }
 }
 
-/// A path dependency's path.
+/// A path dependency's path, and the `version` beside it.
 enum PathDependency<'m, 'w> {
     /// Written in the member's manifest, from its directory.
-    Own(&'m str),
+    Own(&'m str, Option<&'m str>),
     /// The workspace's (`{ workspace = true }`), from the root.
-    Shared(&'w str),
+    Shared(&'w str, Option<&'w str>),
+}
+
+/// A key's text in a dependency's table.
+fn text<'a>(dep: &'a Value, key: &str) -> Option<&'a str> {
+    dep.get(key).and_then(Value::as_str)
 }
 
 /// The path dependencies of a manifest, normal, dev and build, for any target, as Cargo follows them to find members.
@@ -363,12 +423,13 @@ fn path_dependencies<'m, 'w>(member: &'m Table, workspace: &'w Value) -> Vec<Pat
     let shared = workspace.get("dependencies").and_then(Value::as_table);
     let mut found = Vec::new();
     for (name, dep) in tables.flatten() {
-        if let Some(path) = dep.get("path").and_then(Value::as_str) {
-            found.push(PathDependency::Own(path));
-        } else if dep.get("workspace").and_then(Value::as_bool) == Some(true)
-            && let Some(path) = shared.and_then(|s| s.get(name)?.get("path")?.as_str())
+        if let Some(path) = text(dep, "path") {
+            found.push(PathDependency::Own(path, text(dep, "version")));
+        } else if takes_workspaces(dep)
+            && let Some(dep) = shared.and_then(|s| s.get(name))
+            && let Some(path) = text(dep, "path")
         {
-            found.push(PathDependency::Shared(path));
+            found.push(PathDependency::Shared(path, text(dep, "version")));
         }
     }
     found
@@ -628,6 +689,45 @@ mod tests {
 
     fn package(name: &str, version: &str) -> String {
         format!("[package]\nname = '{name}'\n{version}\n")
+    }
+
+    fn unmet(root: &str, files: &[(&str, &str)]) -> Result<Vec<String>, Error> {
+        let read =
+            |path: &str| -> Result<Option<String>, Error> { Ok(files.iter().find(|(p, _)| *p == path).map(|(_, t)| (*t).to_owned())) };
+        unmet_pins(root, read, |_| -> Result<Vec<String>, Error> { Ok(Vec::new()) })
+    }
+
+    #[test]
+    fn a_pin_that_its_crate_does_not_meet_is_named() {
+        let root = "[workspace]\nmembers = ['a', 'b', 'c']\n[workspace.package]\nversion = '0.2.0'\n\
+            [workspace.dependencies]\nb = { path = 'b', version = '0.2.0' }\nc = { path = 'c', version = '=0.2.0' }\n";
+        let b = package("b", "version.workspace = true");
+        let c = package("c", "version = '0.1.5'");
+        let a = |deps: &str| package("a", &format!("version.workspace = true\n{deps}"));
+        let check = |deps: &str| unmet(root, &[("a/Cargo.toml", &a(deps)), ("b/Cargo.toml", &b), ("c/Cargo.toml", &c)]);
+        // A pin of the workspace's that no member takes means nothing to Cargo.
+        for fine in [
+            "",
+            "[dependencies]\nb.workspace = true",
+            "[dependencies]\nb = { path = '../b' }",
+            "[dependencies]\nb = { path = '../b', version = '0.2' }\nc = { path = '../c', version = '0.1.2' }",
+            "[dependencies]\nx = { path = '../../x', version = '9' }\ny = '1'",
+        ] {
+            assert_eq!(check(fine).unwrap(), Vec::<String>::new(), "{fine}");
+        }
+        for (deps, want) in [
+            ("[dependencies]\nc.workspace = true", "Cargo.toml wants c \"=0.2.0\", and c is 0.1.5"),
+            ("[dev-dependencies]\nb = { path = '../b', version = '=0.1.0' }", "a/Cargo.toml wants b \"=0.1.0\", and b is 0.2.0"),
+            (
+                "[target.'cfg(unix)'.build-dependencies]\nz = { path = '../b', package = 'b', version = '0.1' }",
+                "a/Cargo.toml wants b \"0.1\", and b is 0.2.0",
+            ),
+        ] {
+            assert_eq!(check(deps).unwrap(), [want], "{deps}");
+        }
+        let error = check("[dependencies]\nb = { path = '../b', version = 'new' }").unwrap_err();
+        assert_eq!(error.to_string(), "a/Cargo.toml: `new`, for b, isn't a version requirement");
+        assert_eq!(unmet("[package]\nname = 'a'\nversion = '1.0.0'\n", &[]).unwrap(), Vec::<String>::new());
     }
 
     #[test]
