@@ -304,7 +304,7 @@ pub(crate) fn checked(text: &str, what: &str) -> Result<(), Error> {
     let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
     for b in text.bytes() {
         if quoted {
-            escaped = if b == b'\\' { !escaped } else { false };
+            escaped = b == b'\\' && !escaped;
             quoted = b != b'"' || escaped;
             continue;
         }
