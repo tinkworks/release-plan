@@ -516,7 +516,7 @@ It asks crates.io about the crate first: a version already there does nothing, a
 warns and does nothing (trusted publishing can't create a crate — publish the first version by hand, then add the
 trusted publisher). Otherwise it exchanges the workflow's OIDC JWT (`$ACTIONS_ID_TOKEN_REQUEST_TOKEN` requested at
 `--token-url`, default `$ACTIONS_ID_TOKEN_REQUEST_URL`, with `audience=crates.io`) for a short-lived crates.io
-token, runs `cargo publish --locked` with the token in `CARGO_REGISTRY_TOKEN` only — never in a command line or a
+token, runs `cargo publish --locked -p <name>` with the token in `CARGO_REGISTRY_TOKEN` only — never in a command line or a
 log line — and revokes the token on every exit: a failed publish, and an interrupt (SIGINT/SIGTERM stop cargo and
 exit 130, token revoked first). A mint crates.io refuses is exit 2 naming the trusted-publisher setting to check,
 and revokes nothing, there being no token yet.

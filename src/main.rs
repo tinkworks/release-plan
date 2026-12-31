@@ -1895,7 +1895,8 @@ fn publish_crate(root: &Path, name: &str, version: &Version, api: &str, token_ur
     // not strand the token, which only the revoke on the way out spends.
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut child = Command::new(&cargo)
-        .args(["publish", "--locked"])
+        // Named: without it cargo takes the root's crate, or every default member's.
+        .args(["publish", "--locked", "-p", name])
         .current_dir(root)
         .env("CARGO_REGISTRY_TOKEN", &revoke.token)
         .stdin(std::process::Stdio::null())
