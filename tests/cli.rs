@@ -1488,7 +1488,7 @@ fn publish_crate_mints_publishes_and_revokes_on_every_exit() {
     );
     assert!(seen.iter().any(|l| l.contains("DELETE /trusted_publishing/tokens auth=bearer tok-123")), "{seen:?}");
     let calls = std::fs::read_to_string(fx.join("calls.log")).expect("calls");
-    assert!(calls.contains("publish --locked") && calls.contains("publish token-env=set"), "{calls}");
+    assert!(calls.contains("publish --locked -p alpha\n") && calls.contains("publish token-env=set"), "{calls}");
     assert!(!calls.contains("tok-123"), "the token is never in a command line: {calls}");
 
     // Already out, and not on crates.io at all: nothing is minted.
